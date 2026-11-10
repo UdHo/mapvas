@@ -430,14 +430,18 @@ impl BevyTileLayer {
       if self
         .tile_loader()
         .is_some_and(|loader| loader.tile_type() == TileType::Vector)
-        && ui
-          .checkbox(
-            &mut self.native_vector_tiles_enabled,
-            "native vector geometry",
-          )
-          .changed()
       {
-        self.clear_tiles();
+        let changed = ui
+          .horizontal(|ui| {
+            ui.label("vector rendering");
+            let gpu = ui.radio_value(&mut self.native_vector_tiles_enabled, true, "GPU");
+            let cpu = ui.radio_value(&mut self.native_vector_tiles_enabled, false, "CPU");
+            gpu.changed() || cpu.changed()
+          })
+          .inner;
+        if changed {
+          self.clear_tiles();
+        }
       }
 
       ui.checkbox(&mut self.preload_enabled, "preload adjacent tiles");
@@ -500,7 +504,7 @@ impl BevyTileLayer {
         ui.label(tiles_loaded.to_string());
       });
       ui.horizontal(|ui| {
-        ui.label("Native vector tiles:");
+        ui.label("GPU vector tiles:");
         ui.label(native_tiles_loaded.to_string());
       });
       ui.horizontal(|ui| {
