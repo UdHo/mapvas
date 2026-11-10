@@ -31,8 +31,28 @@ rand = "0.10.3"
 clap = {version ="4.6.7", features=["derive"]}
 arboard = "3.7.0"
 chrono = { version = "0.4.45", features = ["serde"] }
-bevy = "0.20.1"
-bevy_egui = "0.43.1"
+bevy = { version = "0.20.1", default-features = false, features = [
+  "std",
+  "async_executor",
+  "multi_threaded",
+  "bevy_asset",
+  "bevy_log",
+  "bevy_window",
+  "bevy_winit",
+  "x11",
+  "wayland",
+  "bevy_render",
+  "bevy_core_pipeline",
+  "bevy_sprite",
+  "bevy_sprite_render",
+  "bevy_gizmos",
+  "bevy_gizmos_render",
+  "bevy_mesh",
+  "bevy_text",
+  "default_font",
+  "png",
+] }
+bevy_egui = { version = "0.43.1", default-features = false, features = ["manage_clipboard", "open_url", "default_fonts", "render"] }
 winit = "0.30.13"
 egui ={version =  "0.36.0", features = ["serde","bytemuck"]}
 egui_extras = { version = "0.36.0", features = ["all_loaders"] }
