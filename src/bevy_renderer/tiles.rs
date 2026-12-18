@@ -265,6 +265,8 @@ pub struct BevyTileLayer {
   in_flight_tiles: HashSet<Tile>,
   stale_entities: Vec<Entity>,
   stale_native_vector_entities: Vec<Entity>,
+  native_vector_drawn_mesh_tiles: HashSet<Tile>,
+  native_vector_drawn_label_tiles: HashSet<Tile>,
   raster_renderer: Arc<dyn TileRenderer>,
   vector_renderer: Arc<dyn TileRenderer>,
   last_visible_tiles: Vec<Tile>,
@@ -307,6 +309,8 @@ impl BevyTileLayer {
       in_flight_tiles: HashSet::new(),
       stale_entities: Vec::new(),
       stale_native_vector_entities: Vec::new(),
+      native_vector_drawn_mesh_tiles: HashSet::new(),
+      native_vector_drawn_label_tiles: HashSet::new(),
       raster_renderer: Arc::new(RasterTileRenderer::new()),
       vector_renderer: Arc::new(VectorTileRenderer::new()),
       last_visible_tiles: Vec::new(),
@@ -363,6 +367,19 @@ impl BevyTileLayer {
     self.clear_tiles();
   }
 
+  #[cfg(test)]
+  pub(crate) fn loaded_tile_counts(&self) -> (usize, usize) {
+    (
+      self.loaded_tiles.len(),
+      self.loaded_native_vector_tiles.len(),
+    )
+  }
+
+  #[cfg(test)]
+  pub(crate) fn set_native_vector_tiles_enabled(&mut self, enabled: bool) {
+    self.native_vector_tiles_enabled = enabled;
+  }
+
   pub fn set_preload_enabled(&mut self, preload_enabled: bool) {
     self.preload_enabled = preload_enabled;
   }
@@ -376,7 +393,7 @@ impl BevyTileLayer {
   }
 
   pub fn ui(&mut self, ui: &mut egui::Ui) {
-    ui.collapsing("Bevy Tile Layer", |ui| {
+    ui.collapsing("Tile Layer", |ui| {
       ui.checkbox(&mut self.visible, "visible");
 
       let selected_provider = self
@@ -445,10 +462,15 @@ impl BevyTileLayer {
       }
 
       ui.checkbox(&mut self.preload_enabled, "preload adjacent tiles");
-      let debug_changed = ui
-        .checkbox(&mut self.debug_elements_enabled, "debug map elements")
-        .changed();
-      if debug_changed && !self.debug_elements_enabled {
+      let can_inspect = self.native_vector_tiles_active()
+        && self.coordinate_display_mode != CoordinateDisplayMode::GridOnly;
+      ui.add_enabled(
+        can_inspect,
+        egui::Checkbox::new(&mut self.debug_elements_enabled, "debug map elements"),
+      )
+      .on_disabled_hover_text("Show vector tiles with GPU rendering to inspect map elements.")
+      .on_hover_text("Click a map feature to inspect it below.");
+      if !can_inspect || !self.debug_elements_enabled {
         self.selected_debug_feature = None;
       }
 

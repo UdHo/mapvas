@@ -161,7 +161,7 @@ fn configure_bevy_geometry_gizmos(mut config_store: ResMut<GizmoConfigStore>) {
 
 impl BevyGeometryLayer {
   pub fn ui(&mut self, ui: &mut egui::Ui) {
-    ui.collapsing("Bevy Geometry Layer", |ui| {
+    ui.collapsing("Geometry Layer", |ui| {
       ui.checkbox(&mut self.enabled, "visible");
 
       ui.separator();

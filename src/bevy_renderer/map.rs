@@ -12,6 +12,7 @@ use bevy::{
 use bevy_egui::{egui, input::EguiWantsInput};
 
 const KEY_PAN_SPEED: f32 = 500.0;
+const PAN_THRESHOLD: f32 = 3.0;
 const DOUBLE_CLICK_MAX_INTERVAL_SECS: f64 = 0.35;
 const DOUBLE_CLICK_MAX_DISTANCE: f32 = 8.0;
 
@@ -99,7 +100,7 @@ impl Default for BevyMapControl {
 
 impl BevyMapControl {
   pub fn ui(&self, ui: &mut egui::Ui, viewport: Option<MapViewport>) {
-    ui.collapsing("Bevy Map Viewport", |ui| {
+    ui.collapsing("Map Viewport", |ui| {
       if let Some(viewport) = viewport {
         stat_row(ui, "Zoom:", format!("{:.2}", viewport.transform.zoom));
         stat_row(
@@ -124,6 +125,15 @@ impl BevyMapControl {
 
   pub fn set_pointer_blocking_rects(&mut self, rects: Vec<PixelRect>) {
     self.pointer_blocking_rects = rects;
+  }
+
+  fn is_click_at(&self, cursor: PixelPosition) -> bool {
+    self.dragging
+      && !self.left_drag_moved
+      && !self.suppress_left_click_action
+      && self
+        .last_cursor_pos
+        .is_some_and(|start| pixel_distance(start, cursor) <= PAN_THRESHOLD)
   }
 
   fn pointer_blocked_at(&self, cursor: Option<PixelPosition>) -> bool {
@@ -211,9 +221,8 @@ fn bevy_map_input(
   if buttons.just_released(MouseButton::Left) {
     if !egui_pointer_blocked
       && cursor_in_viewport
-      && !control.left_drag_moved
-      && !control.suppress_left_click_action
       && let Some(cursor) = cursor
+      && control.is_click_at(cursor)
     {
       control.actions.push(BevyMapAction::Click(cursor));
     }
@@ -230,8 +239,12 @@ fn bevy_map_input(
     && let (Some(last), Some(current)) = (control.last_cursor_pos, cursor)
   {
     let delta = pixel_delta(last, current);
-    if delta != PixelPosition::default() {
+    // Keep the press position until the cumulative motion starts a pan.
+    if delta != PixelPosition::default()
+      && (control.left_drag_moved || pixel_distance(last, current) > PAN_THRESHOLD)
+    {
       control.left_drag_moved = true;
+      control.last_left_click = None;
       transform.translate(delta);
       control.last_cursor_pos = Some(current);
       changed = true;
@@ -375,4 +388,22 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: String) {
     ui.label(label);
     ui.label(value);
   });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn click_accepts_jitter_but_rejects_drags_and_unpaired_releases() {
+    let mut control = BevyMapControl::default();
+    let start = PixelPosition::default();
+    control.last_cursor_pos = Some(start);
+    assert!(!control.is_click_at(start));
+    control.dragging = true;
+    assert!(control.is_click_at(PixelPosition { x: 1.0, y: 1.0 }));
+    assert!(!control.is_click_at(PixelPosition { x: 4.0, y: 0.0 }));
+    control.left_drag_moved = true;
+    assert!(!control.is_click_at(start));
+  }
 }

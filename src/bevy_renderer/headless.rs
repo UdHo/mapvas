@@ -373,3 +373,262 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     "unknown panic payload".to_owned()
   }
 }
+
+#[cfg(test)]
+mod scroll_bench {
+  use std::time::Instant;
+
+  use bevy::app::PluginsState;
+
+  use super::*;
+  use crate::map::coordinates::WGS84Coordinate;
+
+  use bevy::render::{
+    RenderApp, pipelined_rendering::PipelinedRenderingPlugin, render_resource::PollType,
+    renderer::RenderDevice,
+  };
+
+  fn size_factor() -> u32 {
+    std::env::var("BENCH_SIZE")
+      .ok()
+      .and_then(|s| s.parse().ok())
+      .unwrap_or(1)
+  }
+
+  fn width() -> u32 {
+    1600 * size_factor()
+  }
+
+  fn height() -> u32 {
+    1200 * size_factor()
+  }
+
+  static GPU_WAIT_MS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+
+  fn frame(app: &mut App) -> f64 {
+    let start = Instant::now();
+    app.update();
+    let cpu_done = Instant::now();
+    let device = app
+      .sub_app(RenderApp)
+      .world()
+      .resource::<RenderDevice>()
+      .clone();
+    let _ = device.poll(PollType::wait_indefinitely());
+    GPU_WAIT_MS
+      .lock()
+      .unwrap()
+      .push(cpu_done.elapsed().as_secs_f64() * 1000.0);
+    start.elapsed().as_secs_f64() * 1000.0
+  }
+
+  #[derive(Resource, Default)]
+  struct BenchMotion {
+    base: Option<crate::map::viewport::MapViewport>,
+    zoom: f32,
+    pan_x: f32,
+  }
+
+  fn apply_bench_motion(mut motion: ResMut<BenchMotion>, mut viewport: ResMut<BevyMapViewport>) {
+    if motion.base.is_none() {
+      motion.base = viewport.get();
+    }
+    let Some(mut vp) = motion.base else {
+      return;
+    };
+    let center = PixelPosition {
+      x: width() as f32 / 2.0,
+      y: height() as f32 / 2.0,
+    };
+    let factor = motion.zoom.max(1.0);
+    vp.transform.zoom *= factor;
+    vp.transform.trans.x = center.x - (center.x - vp.transform.trans.x) * factor + motion.pan_x;
+    vp.transform.trans.y = center.y - (center.y - vp.transform.trans.y) * factor;
+    viewport.set(Some(vp));
+  }
+
+  fn bench_camera_msaa(mut commands: Commands, cameras: Query<Entity, Added<Camera2d>>) {
+    let samples = std::env::var("BENCH_MSAA")
+      .ok()
+      .and_then(|s| s.parse().ok())
+      .unwrap_or(4);
+    for camera in &cameras {
+      commands.entity(camera).insert(Msaa::from_samples(samples));
+    }
+  }
+
+  fn bench_hide_text(mut texts: Query<&mut Visibility, With<Text2d>>) {
+    if std::env::var("BENCH_HIDE_TEXT").is_ok() {
+      for mut visibility in &mut texts {
+        *visibility = Visibility::Hidden;
+      }
+    }
+  }
+
+  fn stats(label: &str, frames: &mut [f64]) {
+    frames.sort_by(f64::total_cmp);
+    let n = frames.len();
+    let mean = frames.iter().sum::<f64>() / n as f64;
+    let pct = |p: f64| frames[((n as f64 - 1.0) * p).round() as usize];
+    let over = frames.iter().filter(|ms| **ms > 16.7).count();
+    let over33 = frames.iter().filter(|ms| **ms > 33.3).count();
+    let gpu_wait = std::mem::take(&mut *GPU_WAIT_MS.lock().unwrap());
+    let gpu_mean = gpu_wait.iter().sum::<f64>() / gpu_wait.len().max(1) as f64;
+    println!(
+      "{label:<16} n={n} gpu_wait={gpu_mean:5.2}ms mean={mean:6.2}ms p50={:6.2} p95={:6.2} p99={:6.2} max={:7.2} >16.7ms={over} >33ms={over33}",
+      pct(0.5),
+      pct(0.95),
+      pct(0.99),
+      frames[n - 1]
+    );
+  }
+
+  fn report_entities(app: &mut App) {
+    let world = app.world_mut();
+    let texts = world
+      .query::<(&Text2d, &InheritedVisibility)>()
+      .iter(world)
+      .filter(|(_, v)| v.get())
+      .count();
+    let meshes = world
+      .query::<(&Mesh2d, &InheritedVisibility)>()
+      .iter(world)
+      .filter(|(_, v)| v.get())
+      .count();
+    let sprites = world
+      .query::<(&Sprite, &InheritedVisibility)>()
+      .iter(world)
+      .filter(|(_, v)| v.get())
+      .count();
+    let (image_tiles, gpu_tiles) = world.resource::<BevyTileLayer>().loaded_tile_counts();
+    println!(
+      "  visible: text2d={texts} mesh2d={meshes} sprites={sprites}; loaded tiles: image={image_tiles} gpu={gpu_tiles}"
+    );
+  }
+
+  fn run(native: bool) {
+    let config = Config::new();
+    init_style_config(config.vector_style_file.as_deref());
+    let runtime = build_runtime();
+    let _guard = runtime.handle().enter();
+    let (repaint_sender, _repaint_receiver) = std::sync::mpsc::channel();
+    let (mut map, remote, _data_holder) =
+      Map::new_bevy(config.clone(), RepaintSignal::channel(repaint_sender));
+    map.set_headless();
+    remote.handle_map_event(MapEvent::FocusOn {
+      coordinate: WGS84Coordinate {
+        lat: 52.52,
+        lon: 13.405,
+      },
+      zoom_level: Some(
+        std::env::var("BENCH_ZOOM")
+          .ok()
+          .and_then(|z| z.parse().ok())
+          .unwrap_or(14),
+      ),
+    });
+
+    let mut tile_layer = BevyTileLayer::new(config.clone(), BevyWakeup::default());
+    tile_layer.set_preload_enabled(true);
+    tile_layer.set_native_vector_tiles_enabled(native);
+
+    let (capture_sender, _capture_receiver) = std::sync::mpsc::channel();
+    let mut app = App::new();
+    app
+      .insert_non_send(BevyHeadlessState::new(
+        map,
+        config,
+        width(),
+        height(),
+        true,
+        capture_sender,
+      ))
+      .insert_resource(ClearColor(Color::WHITE))
+      .insert_resource(BevyRenderSurface::new(width() as f32, height() as f32))
+      .insert_resource(BevyTileRuntime(runtime.handle().clone()))
+      .insert_resource(tile_layer)
+      .init_resource::<BenchMotion>()
+      .add_plugins(
+        DefaultPlugins
+          .set(WindowPlugin {
+            primary_window: None,
+            exit_condition: ExitCondition::DontExit,
+            ..Default::default()
+          })
+          .disable::<LogPlugin>()
+          .disable::<WinitPlugin>()
+          .disable::<PipelinedRenderingPlugin>(),
+      )
+      .add_plugins(MapvasBevyRenderPlugin::headless())
+      .add_systems(Startup, setup_headless_camera)
+      .add_systems(
+        PreUpdate,
+        (drive_headless_map_frame, apply_bench_motion).chain(),
+      )
+      .add_systems(PostUpdate, bench_camera_msaa)
+      .add_systems(
+        PostUpdate,
+        bench_hide_text.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+      );
+    while app.plugins_state() == PluginsState::Adding {
+      bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+
+    let settle = |app: &mut App| {
+      for _ in 0..3000 {
+        app.update();
+        std::thread::sleep(Duration::from_millis(2));
+        if !app.world().resource::<BevyTileLayer>().has_pending_work() {
+          break;
+        }
+      }
+      for _ in 0..30 {
+        app.update();
+      }
+    };
+    settle(&mut app);
+    report_entities(&mut app);
+
+    let mode = if native { "GPU" } else { "CPU" };
+    let mut zoom_frames = Vec::new();
+    for i in 1..=300 {
+      app.world_mut().resource_mut::<BenchMotion>().zoom = 1.008_f32.powi(i);
+      zoom_frames.push(frame(&mut app));
+      std::thread::sleep(Duration::from_millis(4));
+    }
+    stats(&format!("{mode} zoom in"), &mut zoom_frames);
+    report_entities(&mut app);
+
+    settle(&mut app);
+    let mut zoom_out_frames = Vec::new();
+    for i in 1..=300 {
+      app.world_mut().resource_mut::<BenchMotion>().zoom = 1.008_f32.powi(300 - i);
+      zoom_out_frames.push(frame(&mut app));
+      std::thread::sleep(Duration::from_millis(4));
+    }
+    stats(&format!("{mode} zoom out"), &mut zoom_out_frames);
+
+    settle(&mut app);
+    let mut pan_frames = Vec::new();
+    for i in 1..=300 {
+      app.world_mut().resource_mut::<BenchMotion>().pan_x = -6.0 * i as f32;
+      pan_frames.push(frame(&mut app));
+      std::thread::sleep(Duration::from_millis(4));
+    }
+    stats(&format!("{mode} pan"), &mut pan_frames);
+  }
+
+  #[test]
+  #[ignore = "benchmark; needs a GPU and the configured vector tile provider"]
+  fn scroll_frame_times() {
+    let mode = std::env::var("BENCH_MODE").unwrap_or_default();
+    if mode != "cpu" {
+      run(true);
+    }
+    if mode != "gpu" {
+      run(false);
+    }
+  }
+}

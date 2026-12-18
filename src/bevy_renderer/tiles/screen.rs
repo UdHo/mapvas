@@ -108,6 +108,13 @@ pub(super) fn native_vector_label_font_size(
     .min(cfg.font_sizes.max_font_size)
 }
 
+/// Bevy lays out and rasterizes glyphs per font size, so label sizes are snapped to a few
+/// steps per octave; the remaining factor (<= 1) is applied through the transform scale.
+pub(super) fn native_vector_label_raster_font_size(font_size: f32) -> f32 {
+  const STEPS_PER_OCTAVE: f32 = 4.0;
+  ((font_size.max(1.0).log2() * STEPS_PER_OCTAVE).ceil() / STEPS_PER_OCTAVE).exp2()
+}
+
 pub(super) fn native_vector_label_marker_radius(scale: f32, cfg: &StyleConfig) -> f32 {
   let max_radius = cfg.markers.max_radius.max(cfg.markers.base_radius);
   (cfg.markers.base_radius * scale).clamp(0.0, max_radius)

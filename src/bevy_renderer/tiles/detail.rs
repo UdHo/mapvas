@@ -1,6 +1,6 @@
 use crate::map::coordinates::{Transform, tile_zoom_for_transform};
 
-const BASE_TILE_DETAIL_FACTOR: f32 = 2.0;
+const BASE_TILE_DETAIL_FACTOR: f32 = 1.5;
 pub(super) const MIN_TILE_DETAIL_FACTOR: f32 = 0.5;
 pub(super) const MAX_TILE_DETAIL_FACTOR: f32 = 2.0;
 
@@ -51,9 +51,9 @@ mod tests {
     let mut transform = crate::map::coordinates::Transform::default();
     transform.zoom = 2f32.powi(10);
 
-    assert_eq!(tile_zoom_with_detail_factor(transform, 0.5), 12);
-    assert_eq!(tile_zoom_with_detail_factor(transform, 1.0), 13);
-    assert_eq!(tile_zoom_with_detail_factor(transform, 2.0), 14);
+    assert_eq!(tile_zoom_with_detail_factor(transform, 0.5), 11);
+    assert_eq!(tile_zoom_with_detail_factor(transform, 1.0), 12);
+    assert_eq!(tile_zoom_with_detail_factor(transform, 2.0), 13);
   }
 
   #[test]
@@ -73,9 +73,9 @@ mod tests {
 
   #[test]
   fn effective_tile_detail_factor_includes_base_factor() {
-    assert_eq!(effective_tile_detail_factor(0.5), 1.0);
-    assert_eq!(effective_tile_detail_factor(1.0), 2.0);
-    assert_eq!(effective_tile_detail_factor(2.0), 4.0);
+    assert_eq!(effective_tile_detail_factor(0.5), 0.75);
+    assert_eq!(effective_tile_detail_factor(1.0), 1.5);
+    assert_eq!(effective_tile_detail_factor(2.0), 3.0);
   }
 
   #[test]
