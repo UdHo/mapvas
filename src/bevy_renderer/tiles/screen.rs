@@ -6,7 +6,7 @@ use crate::map::{
 use bevy::prelude::*;
 
 use super::super::surface::BevyRenderSurface;
-use super::{NativeVectorTileBounds, NativeVectorTileLabelInstance};
+use super::NativeVectorTileBounds;
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn native_vector_bounds_visible_wrap_offsets(
@@ -91,33 +91,9 @@ pub(super) fn native_vector_label_screen_positions(
   positions
 }
 
-pub(super) fn native_vector_label_scale(
-  viewport: MapViewport,
-  label: &NativeVectorTileLabelInstance,
-) -> f32 {
-  (label.tile_world_size * viewport.transform.zoom / 256.0).max(0.0)
-}
-
-pub(super) fn native_vector_label_font_size(
-  base_font_size: f32,
-  scale: f32,
-  cfg: &StyleConfig,
-) -> f32 {
-  (base_font_size * scale)
-    .max(1.0)
-    .min(cfg.font_sizes.max_font_size)
-}
-
-/// Bevy lays out and rasterizes glyphs per font size, so label sizes are snapped to a few
-/// steps per octave; the remaining factor (<= 1) is applied through the transform scale.
-pub(super) fn native_vector_label_raster_font_size(font_size: f32) -> f32 {
-  const STEPS_PER_OCTAVE: f32 = 4.0;
-  ((font_size.max(1.0).log2() * STEPS_PER_OCTAVE).ceil() / STEPS_PER_OCTAVE).exp2()
-}
-
-pub(super) fn native_vector_label_marker_radius(scale: f32, cfg: &StyleConfig) -> f32 {
-  let max_radius = cfg.markers.max_radius.max(cfg.markers.base_radius);
-  (cfg.markers.base_radius * scale).clamp(0.0, max_radius)
+/// Logical screen pixels stay stable across tile boundaries, parent fallback and overzoom.
+pub(super) fn native_vector_label_font_size(base_font_size: f32, cfg: &StyleConfig) -> f32 {
+  base_font_size.max(10.0).min(cfg.font_sizes.max_font_size)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

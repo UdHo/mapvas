@@ -59,6 +59,7 @@ impl VectorTileRenderer {
     layer_index: usize,
     layer_name: &str,
     tile_zoom: u8,
+    label_zoom: u8,
     tile_size: u32,
   ) -> (
     Vec<(
@@ -167,7 +168,7 @@ impl VectorTileRenderer {
           );
 
           // Collect water AND road features with names for labeling
-          if feature_name.is_some() && should_show_line_label(layer_name, road_class, tile_zoom) {
+          if feature_name.is_some() && should_show_line_label(layer_name, road_class, label_zoom) {
             line_labels.push((
               line.clone(),
               feature_name.unwrap().to_string(),
@@ -176,7 +177,7 @@ impl VectorTileRenderer {
           }
         }
         geo_types::Geometry::MultiLineString(multi) => {
-          for line in multi.iter() {
+          for (part, line) in multi.iter().enumerate() {
             line_count += 1;
 
             // For Protomaps roads layer: use 'kind_detail' which has the actual road type
@@ -193,8 +194,8 @@ impl VectorTileRenderer {
 
             // Collect water and road features with names for labeling (only first line of multi)
             if feature_name.is_some()
-              && should_show_line_label(layer_name, road_class, tile_zoom)
-              && line_count == 1
+              && should_show_line_label(layer_name, road_class, label_zoom)
+              && part == 0
             {
               line_labels.push((
                 line.clone(),
@@ -432,17 +433,13 @@ impl VectorTileRenderer {
     }
   }
 
-  fn line_label_is_road(layer_name: &str) -> bool {
-    matches!(layer_name, "road" | "roads" | "transportation" | "highway")
-  }
-
   fn line_feature_class<'a>(
     layer_name: &str,
     feature_class: &'a str,
     feature_kind: Option<&'a str>,
     feature_kind_detail: Option<&'a str>,
   ) -> &'a str {
-    if Self::line_label_is_road(layer_name) {
+    if styling::is_road_label_layer(layer_name) {
       feature_kind_detail.unwrap_or(feature_kind.unwrap_or(feature_class))
     } else {
       feature_class
@@ -468,6 +465,7 @@ impl TileRenderer for VectorTileRenderer {
   ) -> Result<TileImage, TileRenderError> {
     let start = std::time::Instant::now();
     let scaled_size = style_config().rendering.tile_size * scale;
+    let label_zoom = tile.zoom.saturating_add(scale.max(1).ilog2() as u8);
     log::info!(
       "VectorTileRenderer::render_scaled called for {tile:?}, data size: {} bytes, scale: {scale}x ({}x{})",
       data.len(),
@@ -537,6 +535,7 @@ impl TileRenderer for VectorTileRenderer {
           index,
           layer_name,
           tile.zoom,
+          label_zoom,
           scaled_size,
         );
         all_point_features.extend(point_features);
@@ -548,8 +547,15 @@ impl TileRenderer for VectorTileRenderer {
     for (index, name) in layer_names.iter().enumerate() {
       if !layer_order.contains(&name.as_str()) {
         log::info!("Rendering extra layer '{name}' at index {index}");
-        let (point_features, line_labels) =
-          Self::render_layer(&mut pixmap, &reader, index, name, tile.zoom, scaled_size);
+        let (point_features, line_labels) = Self::render_layer(
+          &mut pixmap,
+          &reader,
+          index,
+          name,
+          tile.zoom,
+          label_zoom,
+          scaled_size,
+        );
         all_point_features.extend(point_features);
         all_line_labels.extend(line_labels);
       }
@@ -605,7 +611,7 @@ impl TileRenderer for VectorTileRenderer {
       }
 
       // Different colors for roads vs water features
-      let (color, font_size_base) = if Self::line_label_is_road(&layer_name) {
+      let (color, font_size_base) = if styling::is_road_label_layer(&layer_name) {
         (cfg.road_label.to_color(), cfg.font_sizes.road_label)
       } else {
         (cfg.water_label.to_color(), cfg.font_sizes.water_label)
@@ -618,7 +624,8 @@ impl TileRenderer for VectorTileRenderer {
       let path_length = calculate_path_length(&scaled_coords);
 
       // Estimate text width
-      let estimated_text_width = name.len() as f32 * font_size * cfg.font_sizes.char_width_ratio;
+      let estimated_text_width =
+        name.chars().count() as f32 * font_size * cfg.font_sizes.char_width_ratio;
 
       // Skip if text is too long for the path
       if estimated_text_width > path_length * cfg.font_sizes.max_path_coverage {

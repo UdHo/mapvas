@@ -1096,6 +1096,11 @@ pub fn get_road_styling(
   feature_class: &str,
   tile_zoom: u8,
 ) -> (Color, f32, Color, f32) {
+  // OpenMapTiles supplies separate paths for text placement, not extra road strokes.
+  if layer_name == "transportation_name" {
+    let clear = Color::from_rgba8(0, 0, 0, 0);
+    return (clear, 0.0, clear, 0.0);
+  }
   let cfg = style_config();
 
   // Handle water features
@@ -1135,19 +1140,29 @@ pub fn get_road_styling(
 
 #[must_use]
 pub fn should_show_line_label(layer_name: &str, feature_class: &str, tile_zoom: u8) -> bool {
+  line_label_min_zoom(layer_name, feature_class).is_some_and(|min| tile_zoom >= min)
+}
+
+pub(crate) fn is_road_label_layer(layer_name: &str) -> bool {
+  matches!(
+    layer_name,
+    "road" | "roads" | "transportation" | "transportation_name" | "highway"
+  )
+}
+
+pub(crate) fn line_label_min_zoom(layer_name: &str, feature_class: &str) -> Option<u8> {
   if matches!(layer_name, "water" | "waterway") {
-    return tile_zoom >= 10;
+    return Some(10);
   }
-
-  if !matches!(layer_name, "road" | "roads" | "transportation" | "highway") {
-    return false;
+  if !is_road_label_layer(layer_name) {
+    return None;
   }
-
   let min_zoom = match feature_class {
     "motorway" | "trunk" => 11,
     "primary" => 12,
     "secondary" => 13,
     "tertiary" => 14,
+    "minor" if layer_name == "transportation_name" => 15,
     "residential" | "unclassified" => 15,
     "service" | "minor" => 16,
     "motorway_link" | "trunk_link" | "primary_link" | "secondary_link" | "tertiary_link" => 16,
@@ -1155,7 +1170,7 @@ pub fn should_show_line_label(layer_name: &str, feature_class: &str, tile_zoom: 
     _ => 15,
   };
 
-  tile_zoom >= min_zoom
+  Some(min_zoom)
 }
 
 /// Get font size for a place feature based on its type and importance
@@ -1235,39 +1250,70 @@ fn color_luminance(color: Rgb) -> f32 {
   0.2126 * f32::from(color.r) + 0.7152 * f32::from(color.g) + 0.0722 * f32::from(color.b)
 }
 
-/// Check if a place feature should be shown at the given zoom level
+impl VisibilityConfig {
+  pub(crate) fn place_min_zoom(
+    &self,
+    kind: Option<&str>,
+    rank: Option<i64>,
+    is_capital: bool,
+  ) -> Option<u8> {
+    if is_capital {
+      return Some(self.capital_min_zoom);
+    }
+    match kind? {
+      "country" => Some(self.country_min_zoom),
+      "city" | "locality" => match rank {
+        Some(..=14) => Some(self.city_rank_14_min_zoom),
+        Some(15) => Some(self.city_rank_15_min_zoom),
+        Some(16) => Some(self.city_rank_16_min_zoom),
+        Some(17) => Some(self.city_rank_17_min_zoom),
+        Some(_) => None,
+        None => Some(self.city_no_rank_min_zoom),
+      },
+      "town" => Some(self.town_min_zoom),
+      "village" => Some(self.village_min_zoom),
+      _ => None,
+    }
+  }
+}
+
 #[must_use]
-#[allow(clippy::match_same_arms)]
 pub fn should_show_place(
   feature_kind_detail: Option<&str>,
   population_rank: Option<i64>,
   is_capital: bool,
   zoom: u8,
 ) -> bool {
-  let vis = &style_config().visibility;
-
-  match (feature_kind_detail, population_rank, is_capital, zoom) {
-    (_, _, true, z) if z >= vis.capital_min_zoom => true,
-    (Some("city"), Some(pr), _, z) if z < vis.city_rank_14_min_zoom => pr <= 14,
-    (Some("city"), Some(pr), _, z) if z < vis.city_rank_15_min_zoom => pr <= 15,
-    (Some("city"), Some(pr), _, z) if z < vis.city_rank_16_min_zoom => pr <= 16,
-    (Some("city"), Some(pr), _, z) if z >= vis.city_rank_17_min_zoom => pr <= 17,
-    (Some("city"), None, _, z) => z >= vis.city_no_rank_min_zoom,
-    (Some("locality"), Some(pr), _, z) if z < vis.city_rank_14_min_zoom => pr <= 14,
-    (Some("locality"), Some(pr), _, z) if z < vis.city_rank_15_min_zoom => pr <= 15,
-    (Some("locality"), Some(pr), _, z) if z < vis.city_rank_16_min_zoom => pr <= 16,
-    (Some("locality"), Some(pr), _, z) if z >= vis.city_rank_17_min_zoom => pr <= 17,
-    (Some("locality"), None, _, z) => z >= vis.city_no_rank_min_zoom,
-    (Some("town"), _, _, z) => z >= vis.town_min_zoom,
-    (Some("village"), _, _, z) => z >= vis.village_min_zoom,
-    (Some("country"), _, _, z) => z >= vis.country_min_zoom,
-    _ => false,
-  }
+  style_config()
+    .visibility
+    .place_min_zoom(feature_kind_detail, population_rank, is_capital)
+    .is_some_and(|min_zoom| zoom >= min_zoom)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn place_labels_start_at_their_configured_zoom() {
+    let vis = VisibilityConfig {
+      city_rank_17_min_zoom: 10,
+      ..Default::default()
+    };
+    assert_eq!(vis.place_min_zoom(Some("city"), Some(17), true), Some(3));
+    for (rank, zoom) in [(13, 5), (14, 5), (15, 7), (16, 9), (17, 10)] {
+      assert_eq!(
+        vis.place_min_zoom(Some("city"), Some(rank), false),
+        Some(zoom)
+      );
+      assert_eq!(
+        vis.place_min_zoom(Some("locality"), Some(rank), false),
+        Some(zoom)
+      );
+    }
+    assert_eq!(vis.place_min_zoom(Some("city"), None, false), Some(8));
+    assert_eq!(vis.place_min_zoom(Some("city"), Some(18), false), None);
+  }
 
   #[test]
   fn country_labels_are_markerless_and_muted() {

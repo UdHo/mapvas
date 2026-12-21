@@ -13,6 +13,7 @@ pub use vector::styling::{
   save_style_config, set_style_config, should_show_line_label, should_show_place,
   should_show_place_point_label, style_config, style_version,
 };
+pub(crate) use vector::styling::{is_road_label_layer, line_label_min_zoom};
 
 use thiserror::Error;
 

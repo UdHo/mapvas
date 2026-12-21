@@ -159,6 +159,12 @@ struct NativeVectorTileMeshInstance {
   entities: Vec<Entity>,
 }
 
+struct LabelLayout {
+  min_zoom: u8,
+  char_count: usize,
+  path_length: Option<f32>,
+}
+
 struct NativeVectorTileLabelSpec {
   coord: PixelCoordinate,
   text: String,
@@ -168,7 +174,7 @@ struct NativeVectorTileLabelSpec {
   show_marker: bool,
   centered: bool,
   max_point_zoom: Option<u8>,
-  tile_world_size: f32,
+  layout: LabelLayout,
 }
 
 #[derive(Clone, Copy)]
@@ -186,7 +192,7 @@ struct NativeVectorTileLabelInstance {
   show_marker: bool,
   centered: bool,
   max_point_zoom: Option<u8>,
-  tile_world_size: f32,
+  layout: LabelLayout,
   entities: Vec<NativeVectorTileLabelCopy>,
 }
 

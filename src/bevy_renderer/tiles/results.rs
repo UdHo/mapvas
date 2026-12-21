@@ -80,7 +80,7 @@ pub(super) fn collect_finished_tiles(
             show_marker: spec.show_marker,
             centered: spec.centered,
             max_point_zoom: spec.max_point_zoom,
-            tile_world_size: spec.tile_world_size,
+            layout: spec.layout,
             entities: Vec::new(),
           })
           .collect::<Vec<_>>();

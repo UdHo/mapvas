@@ -9,19 +9,18 @@ use crate::map::{
   viewport::MapViewport,
 };
 use bevy::{prelude::*, sprite::Anchor};
+use rstar::{AABB, RTree, primitives::Rectangle as LabelRect};
 
 use super::super::{map::BevyMapViewport, surface::BevyRenderSurface};
 use super::{
   BevyNativeVectorTileLabelMarker, BevyNativeVectorTileLabelText, BevyNativeVectorTileMesh,
-  BevyTileLayer, BevyTileOverlayGizmos, NativeVectorDebugFeature, NativeVectorDebugGeometry,
-  NativeVectorDebugSelection, NativeVectorTileBounds, NativeVectorTileLabelCopy,
-  NativeVectorTileLabelInstance, NativeVectorTileMeshInstance,
+  BevyTileLayer, BevyTileOverlayGizmos, LabelLayout, NativeVectorDebugFeature,
+  NativeVectorDebugGeometry, NativeVectorDebugSelection, NativeVectorTileBounds,
+  NativeVectorTileLabelCopy, NativeVectorTileLabelInstance, NativeVectorTileMeshInstance,
   fonts::BevyTileLabelFonts,
   screen::{
     native_vector_bounds_visible_wrap_offsets, native_vector_label_font_size,
-    native_vector_label_marker_radius, native_vector_label_raster_font_size,
-    native_vector_label_scale, native_vector_label_screen_positions, native_vector_tile_transform,
-    screen_to_bevy_2d,
+    native_vector_label_screen_positions, native_vector_tile_transform, screen_to_bevy_2d,
   },
 };
 
@@ -331,6 +330,38 @@ mod tests {
   use super::*;
 
   #[test]
+  fn place_labels_keep_style_sizes_and_respect_the_cap() {
+    let mut cfg = StyleConfig::default();
+    for size in [10.0, 12.0, 14.0] {
+      assert_eq!(native_vector_label_font_size(size, &cfg), size);
+    }
+    assert_eq!(native_vector_label_font_size(7.5, &cfg), 10.0);
+    cfg.font_sizes.max_font_size = 13.0;
+    assert_eq!(native_vector_label_font_size(14.0, &cfg), 13.0);
+  }
+
+  #[test]
+  fn place_labels_reserve_space_for_centered_text_and_markers() {
+    let mut occupied = RTree::new();
+    let mut place = |x, y, centered| {
+      reserve_label(
+        &mut occupied,
+        PixelPosition { x, y },
+        60.0,
+        12.0,
+        centered,
+        4.0,
+        2.0,
+      )
+    };
+    assert!(place(100.0, 100.0, true));
+    assert!(!place(131.0, 100.0, false));
+    assert!(place(145.0, 100.0, false));
+    assert!(!place(220.0, 100.0, true));
+    assert!(place(100.0, 122.0, true));
+  }
+
+  #[test]
   fn debug_polygon_ring_hit_detects_inside_point() {
     let ring = vec![
       PixelCoordinate::new(0.0, 0.0),
@@ -515,13 +546,21 @@ pub(super) fn update_native_vector_tile_labels(
   let cfg = style_config();
   let request_zoom = layer.current_request_zoom;
   let map_zoom = layer.current_ideal_zoom;
+  let mut candidates = Vec::new();
   for tile in &layer.plan.ordered {
     let entry = layer
       .loaded_native_vector_tiles
       .get_mut(tile)
       .expect("planned vector tile");
-    for label in &mut entry.labels {
-      if !should_show_place_point_label(label.max_point_zoom, map_zoom) {
+    for (index, label) in entry.labels.iter_mut().enumerate() {
+      // Tile detail, overzoom and parent fallback can all differ from the live zoom.
+      if !label.layout.fits(
+        map_zoom,
+        viewport.transform.zoom,
+        label.base_font_size,
+        &cfg,
+      ) || !should_show_place_point_label(label.max_point_zoom, map_zoom)
+      {
         hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
         continue;
       }
@@ -534,18 +573,88 @@ pub(super) fn update_native_vector_tile_labels(
         hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
         continue;
       }
-      update_native_vector_tile_label_instance(
-        &mut commands,
-        viewport,
-        surface,
-        label,
-        &cfg,
-        &label_fonts.map_label,
-        &mut markers,
-        &mut texts,
-      );
+      let positions = native_vector_label_screen_positions(label.coord, viewport);
+      if positions.is_empty() {
+        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
+        continue;
+      }
+      candidates.push((
+        label.base_font_size,
+        label.layout.min_zoom,
+        *tile,
+        index,
+        positions,
+      ));
     }
   }
+
+  // Resolve conflicts across tile edges. Keep tile order for equally important labels.
+  candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+  let mut occupied = RTree::new();
+  for (_, _, tile, index, positions) in candidates {
+    let label = &mut layer
+      .loaded_native_vector_tiles
+      .get_mut(&tile)
+      .expect("planned vector tile")
+      .labels[index];
+    update_native_vector_tile_label_instance(
+      &mut commands,
+      positions,
+      &mut occupied,
+      surface,
+      label,
+      &cfg,
+      &label_fonts.map_label,
+      &mut markers,
+      &mut texts,
+    );
+  }
+}
+
+impl LabelLayout {
+  #[allow(clippy::cast_precision_loss)]
+  fn width(&self, font_size: f32, cfg: &StyleConfig) -> f32 {
+    self.char_count as f32 * cfg.font_sizes.char_width_ratio * font_size
+  }
+
+  fn fits(&self, map_zoom: u8, scale: f32, base_font_size: f32, cfg: &StyleConfig) -> bool {
+    map_zoom >= self.min_zoom
+      && self.path_length.is_none_or(|length| {
+        let font_size = native_vector_label_font_size(base_font_size, cfg);
+        self.width(font_size, cfg) <= length * scale * cfg.font_sizes.max_path_coverage
+      })
+  }
+}
+
+fn reserve_label(
+  occupied: &mut RTree<LabelRect<[f32; 2]>>,
+  position: PixelPosition,
+  width: f32,
+  height: f32,
+  centered: bool,
+  offset: f32,
+  radius: f32,
+) -> bool {
+  let left = if centered {
+    position.x - width * 0.5
+  } else {
+    position.x + offset
+  };
+  let min_x = if centered { left } else { position.x - radius };
+  let half_height = height * 0.6;
+  let bounds = AABB::from_corners(
+    [min_x - 2.0, position.y - half_height - 1.0],
+    [left + width + 2.0, position.y + half_height + 1.0],
+  );
+  if occupied
+    .locate_in_envelope_intersecting(bounds)
+    .next()
+    .is_some()
+  {
+    return false;
+  }
+  occupied.insert(LabelRect::from_aabb(bounds));
+  true
 }
 
 fn native_vector_request_tile_at(coord: PixelCoordinate, zoom: u8) -> Tile {
@@ -588,7 +697,8 @@ fn update_native_vector_tile_mesh_instance(
 
 fn update_native_vector_tile_label_instance(
   commands: &mut Commands,
-  viewport: MapViewport,
+  mut positions: Vec<PixelPosition>,
+  occupied: &mut RTree<LabelRect<[f32; 2]>>,
   surface: BevyRenderSurface,
   label: &mut NativeVectorTileLabelInstance,
   cfg: &StyleConfig,
@@ -596,19 +706,32 @@ fn update_native_vector_tile_label_instance(
   markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
   texts: &mut NativeVectorLabelTextQuery<'_, '_>,
 ) {
-  let positions = native_vector_label_screen_positions(label.coord, viewport);
-  let scale = native_vector_label_scale(viewport, label);
-  let font_size = native_vector_label_font_size(label.base_font_size, scale, cfg);
-  let raster_font_size = native_vector_label_raster_font_size(font_size);
-  let text_scale = Vec3::splat(font_size / raster_font_size);
-  let radius = native_vector_label_marker_radius(scale, cfg);
+  let font_size = native_vector_label_font_size(label.base_font_size, cfg);
+  let radius = cfg.markers.base_radius.min(cfg.markers.max_radius);
   let marker_size = Vec2::splat(radius * 2.0);
   let marker_color = native_vector_color(cfg.marker_dot.to_color());
   let text_offset_x = if label.show_marker {
-    radius + cfg.markers.text_offset_x * scale
+    radius + cfg.markers.text_offset_x
   } else {
     0.0
   };
+  {
+    let width = label.layout.width(font_size, cfg);
+    let (sin, cos) = label.rotation_radians.sin_cos();
+    let bounds_width = width * cos.abs() + font_size * sin.abs();
+    let bounds_height = width * sin.abs() + font_size * cos.abs();
+    positions.retain(|&position| {
+      reserve_label(
+        occupied,
+        position,
+        bounds_width,
+        bounds_height,
+        label.centered,
+        text_offset_x,
+        radius,
+      )
+    });
+  }
   let text_anchor = if label.centered {
     Anchor::CENTER
   } else {
@@ -624,8 +747,7 @@ fn update_native_vector_tile_label_instance(
       bevy_pos.y,
       NATIVE_VECTOR_LABEL_TEXT_Z,
     )
-    .with_rotation(Quat::from_rotation_z(-label.rotation_radians))
-    .with_scale(text_scale);
+    .with_rotation(Quat::from_rotation_z(-label.rotation_radians));
     let existing = label.entities.get(entity_index).copied();
     let marker = update_native_vector_tile_label_marker(
       commands,
@@ -641,7 +763,7 @@ fn update_native_vector_tile_label_instance(
       existing.map(|copy| copy.text),
       text_transform,
       &label.text,
-      raster_font_size,
+      font_size,
       label.text_color,
       text_anchor,
       label_font,

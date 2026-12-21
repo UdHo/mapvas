@@ -3,8 +3,8 @@ use crate::map::{
   tile_renderer::{
     StyleConfig, TileRenderError, background_color, feature_is_national_capital,
     feature_string_property, get_fill_color, get_place_font_size, get_place_label_style,
-    get_road_styling, label_feature_kind_detail, label_population_rank, should_show_line_label,
-    should_show_place, style_config,
+    get_road_styling, is_road_label_layer, label_feature_kind_detail, label_population_rank,
+    line_label_min_zoom, style_config,
   },
 };
 use bevy::{
@@ -14,7 +14,7 @@ use bevy::{
 };
 
 use super::super::{
-  NativeVectorDebugFeature, NativeVectorDebugGeometry, NativeVectorTileBounds,
+  LabelLayout, NativeVectorDebugFeature, NativeVectorDebugGeometry, NativeVectorTileBounds,
   NativeVectorTileContent, NativeVectorTileLabelSpec, NativeVectorTileMeshSpec,
 };
 
@@ -220,11 +220,8 @@ fn append_native_vector_layer(
           layer_name,
           line_class,
           feature_name,
-          style_zoom,
           tile_origin,
-          tile_world_size,
           mvt_to_world,
-          style_pixel_to_world,
         );
       }
       geo_types::Geometry::MultiLineString(multi) => {
@@ -247,11 +244,8 @@ fn append_native_vector_layer(
             layer_name,
             line_class,
             feature_name,
-            style_zoom,
             tile_origin,
-            tile_world_size,
             mvt_to_world,
-            style_pixel_to_world,
           );
         }
       }
@@ -265,9 +259,7 @@ fn append_native_vector_layer(
           feature_name,
           population_rank,
           is_capital,
-          tile.zoom,
           tile_origin,
-          tile_world_size,
           mvt_to_world,
         );
       }
@@ -282,9 +274,7 @@ fn append_native_vector_layer(
             feature_name,
             population_rank,
             is_capital,
-            tile.zoom,
             tile_origin,
-            tile_world_size,
             mvt_to_world,
           );
         }
@@ -331,7 +321,6 @@ fn native_vector_debug_feature(
       population_rank,
       is_capital,
       style_zoom,
-      tile.zoom,
       tile_world_size,
     ),
     bounds,
@@ -479,7 +468,6 @@ fn native_vector_debug_style_summary(
   population_rank: Option<i64>,
   is_capital: bool,
   style_zoom: u8,
-  tile_zoom: u8,
   tile_world_size: f32,
 ) -> String {
   match geometry {
@@ -500,11 +488,14 @@ fn native_vector_debug_style_summary(
       )
     }
     geo_types::Geometry::Point(_) | geo_types::Geometry::MultiPoint(_) => {
-      let show = should_show_place(feature_kind_detail, population_rank, is_capital, tile_zoom);
+      let min_zoom =
+        style_config()
+          .visibility
+          .place_min_zoom(feature_kind_detail, population_rank, is_capital);
       let font_size = get_place_font_size(feature_kind_detail, is_capital, population_rank);
       let label_style = get_place_label_style(feature_kind_detail);
       format!(
-        "label visible={show}, font={font_size:.1}px, marker={}, max_point_zoom={:?}, rank={population_rank:?}, national_capital={is_capital}, tile_world_size={tile_world_size:.2}",
+        "label min_zoom={min_zoom:?}, font={font_size:.1}px, marker={}, max_point_zoom={:?}, rank={population_rank:?}, national_capital={is_capital}, tile_world_size={tile_world_size:.2}",
         label_style.show_marker, label_style.max_point_zoom
       )
     }
@@ -555,7 +546,7 @@ fn line_feature_class<'a>(
   feature_kind: Option<&'a str>,
   feature_kind_detail: Option<&'a str>,
 ) -> &'a str {
-  if matches!(layer_name, "road" | "roads" | "transportation" | "highway") {
+  if is_road_label_layer(layer_name) {
     feature_kind_detail.unwrap_or(feature_kind.unwrap_or(feature_class))
   } else {
     feature_class
@@ -572,9 +563,7 @@ fn append_native_vector_label(
   feature_name: Option<&str>,
   population_rank: Option<i64>,
   is_capital: bool,
-  tile_zoom: u8,
   tile_origin: PixelCoordinate,
-  tile_world_size: f32,
   mvt_to_world: f32,
 ) {
   let Some(label_text) = feature_name else {
@@ -588,9 +577,13 @@ fn append_native_vector_label(
   if layer_name == "water" || feature_kind == Some("ocean") || feature_kind == Some("sea") {
     return;
   }
-  if !should_show_place(feature_kind_detail, population_rank, is_capital, tile_zoom) {
+  let Some(min_zoom) =
+    style_config()
+      .visibility
+      .place_min_zoom(feature_kind_detail, population_rank, is_capital)
+  else {
     return;
-  }
+  };
   let label_style = get_place_label_style(feature_kind_detail);
 
   labels.push(NativeVectorTileLabelSpec {
@@ -605,7 +598,11 @@ fn append_native_vector_label(
     show_marker: label_style.show_marker,
     centered: label_style.centered,
     max_point_zoom: label_style.max_point_zoom,
-    tile_world_size,
+    layout: LabelLayout {
+      min_zoom,
+      char_count: label_text.chars().count(),
+      path_length: None,
+    },
   });
 }
 
@@ -616,11 +613,8 @@ fn append_native_vector_line_label(
   layer_name: &str,
   feature_class: &str,
   feature_name: Option<&str>,
-  tile_zoom: u8,
   tile_origin: PixelCoordinate,
-  tile_world_size: f32,
   mvt_to_world: f32,
-  style_pixel_to_world: f32,
 ) {
   let Some(label_text) = feature_name.map(str::trim).filter(|name| !name.is_empty()) else {
     return;
@@ -629,9 +623,9 @@ fn append_native_vector_line_label(
   let Some((text_color, base_font_size)) = native_vector_line_label_style(layer_name, &cfg) else {
     return;
   };
-  if !should_show_line_label(layer_name, feature_class, tile_zoom) {
+  let Some(min_zoom) = line_label_min_zoom(layer_name, feature_class) else {
     return;
-  }
+  };
 
   let points = line
     .coords()
@@ -642,11 +636,7 @@ fn append_native_vector_line_label(
   }
 
   let path_length = native_vector_path_length(&points);
-  let estimated_text_width = label_text.chars().count() as f32
-    * base_font_size
-    * cfg.font_sizes.char_width_ratio
-    * style_pixel_to_world;
-  if path_length <= 0.0 || estimated_text_width > path_length * cfg.font_sizes.max_path_coverage {
+  if path_length <= 0.0 {
     return;
   }
 
@@ -666,7 +656,11 @@ fn append_native_vector_line_label(
     show_marker: false,
     centered: true,
     max_point_zoom: None,
-    tile_world_size,
+    layout: LabelLayout {
+      min_zoom,
+      char_count: label_text.chars().count(),
+      path_length: Some(path_length),
+    },
   });
 }
 
@@ -674,7 +668,7 @@ fn native_vector_line_label_style(
   layer_name: &str,
   cfg: &StyleConfig,
 ) -> Option<(tiny_skia::Color, f32)> {
-  if matches!(layer_name, "road" | "roads" | "transportation" | "highway") {
+  if is_road_label_layer(layer_name) {
     Some((cfg.road_label.to_color(), cfg.font_sizes.road_label))
   } else if matches!(layer_name, "water" | "waterway") {
     Some((cfg.water_label.to_color(), cfg.font_sizes.water_label))
@@ -1073,4 +1067,55 @@ pub(super) fn native_vector_color(color: tiny_skia::Color) -> Color {
     f32::from(color.blue()) / 255.0,
     f32::from(color.alpha()) / 255.0,
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::map::coordinates::transform_zoom_for_tile_zoom;
+
+  #[test]
+  fn street_names_use_live_zoom_and_screen_length_without_extra_strokes() {
+    let line = geo_types::LineString::from(vec![(0.0, 0.0), (256.0, 0.0)]);
+    let origin = PixelCoordinate::new(0.0, 0.0);
+    let cfg = StyleConfig::default();
+    let tile = Tile {
+      zoom: 14,
+      x: 0,
+      y: 0,
+    };
+    let (nw, se) = tile.position();
+    let world_per_unit = (se.x - nw.x) / cfg.rendering.mvt_extent;
+    let mut batches = Vec::new();
+    append_native_vector_line(
+      &mut batches,
+      &line,
+      "transportation_name",
+      "minor",
+      13,
+      origin,
+      world_per_unit,
+      world_per_unit * 8.0,
+    );
+    assert!(batches.is_empty());
+
+    let mut labels = Vec::new();
+    append_native_vector_line_label(
+      &mut labels,
+      &line,
+      "transportation_name",
+      "minor",
+      Some("Landstraße"),
+      origin,
+      world_per_unit,
+    );
+    let label = &labels[0];
+    assert_eq!(label.text, "Landstraße");
+    assert_eq!(label.layout.char_count, 10);
+    let fits = |zoom, scale| label.layout.fits(zoom, scale, label.base_font_size, &cfg);
+    assert!(!fits(14, transform_zoom_for_tile_zoom(16)));
+    assert!(!fits(15, transform_zoom_for_tile_zoom(15)));
+    assert!(fits(16, transform_zoom_for_tile_zoom(16)));
+    assert!(fits(15, transform_zoom_for_tile_zoom(15) * 1.5));
+  }
 }
