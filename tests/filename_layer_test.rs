@@ -14,7 +14,6 @@ fn test_filename_becomes_layer_name() {
   let mut parser = AutoFileParser::new(&PathBuf::from(filename));
   let events: Vec<_> = parser.parse().collect();
 
-  assert!(!events.is_empty());
   if let Some(MapEvent::Layer(layer)) = events.first() {
     assert_eq!(layer.id, "my_test_file");
     assert_eq!(layer.geometries.len(), 1);
@@ -57,7 +56,6 @@ fn test_file_extension_layer_name(
   let mut parser = AutoFileParser::new(&PathBuf::from(filename));
   let events: Vec<_> = parser.parse().collect();
 
-  assert!(!events.is_empty());
   if let Some(MapEvent::Layer(layer)) = events.first() {
     assert_eq!(layer.id, expected_layer_name);
   } else {

@@ -1,16 +1,16 @@
-use std::rc::Rc;
-
-use egui::Widget as _;
+use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use crate::{
   command_line::{Command, CommandLine, handle_command_line_input, show_command_line_ui},
   config::{Config, HeadingStyle, TileProvider, TileType},
   map::{
-    mapvas_egui::{Map, MapLayerHolder, timeline_widget::IntervalLock},
+    IntervalLock, Map, MapLayerHolder,
+    coordinates::PixelRect,
     tile_renderer::{
       MapStyle, Rgb, RoadStyle, StyleConfig, init_style_config, save_style_config,
       set_style_config, style_config,
     },
+    viewport::{GeometrySnapshot, MapViewport},
   },
   profile_scope,
   remote::Remote,
@@ -27,37 +27,219 @@ pub struct MapApp {
   settings_dialog: std::rc::Rc<std::cell::RefCell<SettingsDialog>>,
   previous_had_highlighted: bool,
   last_heading_style: HeadingStyle,
+  last_output_config: Option<Config>,
   command_line: CommandLine,
   runtime_monitor: Option<RuntimeMonitor>,
+  fps_counter: FpsCounter,
   headless: bool,
+  ui_mode: MapUiMode,
+  quit_requested: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MapUiMode {
+  Egui,
+  Bevy,
+}
+
+const FPS_SMOOTHING_ALPHA: f64 = 0.12;
+const MAX_FPS_SAMPLE_SECONDS: f64 = 1.0;
+const FPS_HISTORY_SAMPLES: usize = 180;
+const FPS_GRAPH_HEIGHT: f32 = 78.0;
+const FPS_GRAPH_MAX_FPS: f64 = 240.0;
+
+#[derive(Clone, Default)]
+struct FpsStats {
+  fps: Option<f64>,
+  frame_time_ms: Option<f64>,
+  history: Vec<f64>,
+}
+
+#[derive(Default)]
+struct FpsCounter {
+  last_frame_time: Option<f64>,
+  fps: Option<f64>,
+  frame_time_ms: Option<f64>,
+  history: VecDeque<f64>,
+}
+
+impl FpsCounter {
+  fn update(&mut self, now: f64) {
+    let Some(last_frame_time) = self.last_frame_time.replace(now) else {
+      return;
+    };
+    let dt = now - last_frame_time;
+    if dt <= 0.0 || dt > MAX_FPS_SAMPLE_SECONDS {
+      return;
+    }
+
+    let current_fps = 1.0 / dt;
+    let current_frame_time_ms = dt * 1_000.0;
+    self.fps = Some(smooth_metric(self.fps, current_fps));
+    self.frame_time_ms = Some(smooth_metric(self.frame_time_ms, current_frame_time_ms));
+    if let Some(fps) = self.fps {
+      self.history.push_back(fps);
+      while self.history.len() > FPS_HISTORY_SAMPLES {
+        self.history.pop_front();
+      }
+    }
+  }
+
+  fn stats(&self) -> FpsStats {
+    FpsStats {
+      fps: self.fps,
+      frame_time_ms: self.frame_time_ms,
+      history: self.history.iter().copied().collect(),
+    }
+  }
+}
+
+fn smooth_metric(previous: Option<f64>, current: f64) -> f64 {
+  previous.map_or(current, |previous| {
+    previous.mul_add(1.0 - FPS_SMOOTHING_ALPHA, current * FPS_SMOOTHING_ALPHA)
+  })
+}
+
+impl MapUiMode {
+  fn map_frame(self, ctx: &egui::Context) -> egui::Frame {
+    match self {
+      Self::Egui => egui::Frame::default().fill(ctx.global_style().visuals.panel_fill),
+      Self::Bevy => egui::Frame::NONE,
+    }
+  }
+}
+
+pub struct MapAppOutput {
+  pub viewport: Option<MapViewport>,
+  pub bevy_pointer_blocking_rects: Vec<PixelRect>,
+  pub config_update: Option<Config>,
+  pub bevy_geometry_snapshot: Option<GeometrySnapshot>,
+  pub screenshot_requests: Vec<PathBuf>,
+  pub quit_requested: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct KnownBevyGeometrySnapshot {
+  pub snapshot_version: u64,
+  pub geometry_version: u64,
 }
 
 impl MapApp {
   #[allow(clippy::needless_pass_by_value)]
-  pub fn new(
+  pub fn new_egui(
     map: Map,
     remote: Remote,
     map_content: Rc<dyn MapLayerHolder>,
     config: Config,
     runtime_monitor: Option<RuntimeMonitor>,
   ) -> Self {
+    Self::new_with_ui_mode(
+      map,
+      remote,
+      map_content,
+      config,
+      runtime_monitor,
+      MapUiMode::Egui,
+    )
+  }
+
+  #[allow(clippy::needless_pass_by_value)]
+  pub fn new_bevy(
+    map: Map,
+    remote: Remote,
+    map_content: Rc<dyn MapLayerHolder>,
+    config: Config,
+    runtime_monitor: Option<RuntimeMonitor>,
+  ) -> Self {
+    Self::new_with_ui_mode(
+      map,
+      remote,
+      map_content,
+      config,
+      runtime_monitor,
+      MapUiMode::Bevy,
+    )
+  }
+
+  fn new_with_ui_mode(
+    map: Map,
+    remote: Remote,
+    map_content: Rc<dyn MapLayerHolder>,
+    config: Config,
+    runtime_monitor: Option<RuntimeMonitor>,
+    ui_mode: MapUiMode,
+  ) -> Self {
     let settings_dialog =
       std::rc::Rc::new(std::cell::RefCell::new(SettingsDialog::new(config.clone())));
-    let sidebar = Sidebar::new(remote, map_content, config.clone(), settings_dialog.clone());
+    let last_heading_style = config.heading_style;
+    let sidebar = Sidebar::new(remote, map_content, config, settings_dialog.clone());
     Self {
       map,
       sidebar,
       settings_dialog,
       previous_had_highlighted: false,
-      last_heading_style: config.heading_style,
+      last_heading_style,
+      last_output_config: None,
       command_line: CommandLine::new(),
       runtime_monitor,
+      fps_counter: FpsCounter::default(),
       headless: false,
+      ui_mode,
+      quit_requested: false,
     }
   }
 
   pub fn set_headless(&mut self) {
     self.headless = true;
+  }
+
+  pub fn set_map_transform(&mut self, transform: crate::map::coordinates::Transform) {
+    self.map.set_transform(transform);
+  }
+
+  pub fn handle_map_double_click(&mut self, pos: crate::map::coordinates::PixelPosition) {
+    self.map.handle_double_click(pos);
+  }
+
+  pub fn handle_map_command_drag(
+    &mut self,
+    pos: crate::map::coordinates::PixelPosition,
+    delta: crate::map::coordinates::PixelPosition,
+    transform: crate::map::coordinates::Transform,
+  ) {
+    self.map.handle_command_drag(pos, delta, transform);
+  }
+
+  pub fn open_map_context_menu(&mut self, pos: crate::map::coordinates::PixelPosition) {
+    self.map.open_command_context_menu(pos);
+  }
+
+  pub fn handle_bevy_map_hover(&mut self, pos: Option<crate::map::coordinates::PixelPosition>) {
+    self.map.handle_bevy_hover(pos);
+  }
+
+  pub fn handle_map_dropped_file(&mut self, path: PathBuf) {
+    self.map.handle_dropped_file(path);
+  }
+
+  pub fn clear_map(&mut self) {
+    self.map.clear();
+  }
+
+  pub fn focus_map(&mut self) {
+    self.map.focus_all_layers();
+  }
+
+  pub fn paste_map(&self) {
+    self.map.paste();
+  }
+
+  pub fn copy_map(&self) {
+    self.map.copy();
+  }
+
+  pub fn request_map_screenshot(&mut self) {
+    self.map.request_screenshot();
   }
 
   #[must_use]
@@ -114,14 +296,34 @@ impl MapApp {
   }
 }
 
-impl eframe::App for MapApp {
+impl MapApp {
   #[allow(clippy::too_many_lines)]
-  fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+  pub fn show_egui(&mut self, ui: &mut egui::Ui) -> MapAppOutput {
+    self.show_with_map_layer_controls(ui, &mut |_| {}, None)
+  }
+
+  pub fn show_bevy(
+    &mut self,
+    ui: &mut egui::Ui,
+    map_layer_controls: &mut dyn FnMut(&mut egui::Ui),
+    known_geometry_snapshot: KnownBevyGeometrySnapshot,
+  ) -> MapAppOutput {
+    self.show_with_map_layer_controls(ui, map_layer_controls, Some(known_geometry_snapshot))
+  }
+
+  #[allow(clippy::too_many_lines)]
+  fn show_with_map_layer_controls(
+    &mut self,
+    ui: &mut egui::Ui,
+    map_layer_controls: &mut dyn FnMut(&mut egui::Ui),
+    known_geometry_snapshot: Option<KnownBevyGeometrySnapshot>,
+  ) -> MapAppOutput {
     let ctx_owned = ui.ctx().clone();
     let ctx = &ctx_owned;
     profile_scope!("MapApp::update");
     // Mark frame for profiling
     crate::profiling::new_frame();
+    self.fps_counter.update(ctx.input(|i| i.time));
 
     // Handle keyboard shortcuts
     ctx.input(|i| {
@@ -272,11 +474,16 @@ impl eframe::App for MapApp {
         .default_size(self.sidebar.width)
         .size_range(200.0..=600.0)
         .resizable(true) // Use egui's built-in resize handle
-        .show_inside(ui, |ui| {
+        .show(ui, |ui| {
           let alpha = self.sidebar.get_content_alpha();
           ui.set_opacity(alpha);
 
-          self.sidebar.ui(ui, self.runtime_monitor.as_ref());
+          self.sidebar.ui(
+            ui,
+            &self.fps_counter.stats(),
+            self.runtime_monitor.as_ref(),
+            map_layer_controls,
+          );
 
           self.sidebar.width = ui.available_width().clamp(200.0, 600.0);
         });
@@ -295,30 +502,64 @@ impl eframe::App for MapApp {
 
     // Handle command line input and execute commands
     if let Some(command) = handle_command_line_input(&mut self.command_line, ctx) {
-      self.execute_command(command, ctx);
+      self.execute_command(command);
     }
 
     egui::CentralPanel::default()
-      .frame(egui::Frame::NONE)
-      .show_inside(ui, |ui| {
+      .frame(self.ui_mode.map_frame(ctx))
+      .show(ui, |ui| {
         profile_scope!("MapApp::central_panel");
-        (&mut self.map).ui(ui);
+        match self.ui_mode {
+          MapUiMode::Egui => {
+            self.map.ui_egui(ui);
+          }
+          MapUiMode::Bevy => {
+            self.map.ui_bevy(ui);
+          }
+        }
       });
 
     // Show command line UI (must be after CentralPanel to appear on top)
     show_command_line_ui(&mut self.command_line, ctx);
 
     self.map.update_state_snapshot();
+    if self.map.has_pending_work() {
+      ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+
+    let bevy_geometry_snapshot_version = self.map.geometry_snapshot_version();
+    let bevy_geometry_snapshot = known_geometry_snapshot.and_then(|known| {
+      (known.snapshot_version != bevy_geometry_snapshot_version)
+        .then(|| self.map.geometry_snapshot_since(known.geometry_version))
+    });
+    let config_update = if self.last_output_config.as_ref() == Some(&current_config) {
+      None
+    } else {
+      self.last_output_config = Some(current_config.clone());
+      Some(current_config)
+    };
+
+    let quit_requested =
+      std::mem::take(&mut self.quit_requested) || self.map.take_shutdown_requested();
+
+    MapAppOutput {
+      viewport: self.map.viewport(),
+      bevy_pointer_blocking_rects: self.map.bevy_pointer_blocking_rects().to_vec(),
+      config_update,
+      bevy_geometry_snapshot,
+      screenshot_requests: self.map.take_screenshot_requests(),
+      quit_requested,
+    }
   }
 }
 
 impl MapApp {
   /// Execute a command from the command line
   #[allow(clippy::too_many_lines)]
-  fn execute_command(&mut self, command: Command, ctx: &egui::Context) {
+  fn execute_command(&mut self, command: Command) {
     match command {
       Command::Quit => {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.quit_requested = true;
         self.command_line.set_message("Goodbye!".to_string(), false);
       }
       Command::Write => {
@@ -329,7 +570,7 @@ impl MapApp {
       }
       Command::WriteQuit => {
         // TODO: Implement save functionality, then quit
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.quit_requested = true;
         self
           .command_line
           .set_message("Write and quit".to_string(), false);
@@ -571,25 +812,13 @@ impl TemporalControls {
     let mut earliest: Option<DateTime<Utc>> = None;
     let mut latest: Option<DateTime<Utc>> = None;
 
-    // We need to access the actual geometries to extract temporal data
-    // Since the layer system doesn't directly expose geometries, we'll use a different approach
-    // For now, we'll extract temporal range through the shapelayer if possible
-
-    // Scan for temporal data by accessing the layers
-    let mut layer_reader = map_content.get_reader();
-    for layer in layer_reader.get_layers() {
-      // Get temporal range directly from the layer trait method
-      let (layer_earliest, layer_latest) = layer.get_temporal_range();
-
-      if let Some(layer_earliest) = layer_earliest {
-        earliest = Some(earliest.map_or(layer_earliest, |e| e.min(layer_earliest)));
-      }
-
-      if let Some(layer_latest) = layer_latest {
-        latest = Some(latest.map_or(layer_latest, |l| l.max(layer_latest)));
-      }
+    let (layer_earliest, layer_latest) = map_content.layer_temporal_range();
+    if let Some(layer_earliest) = layer_earliest {
+      earliest = Some(earliest.map_or(layer_earliest, |e| e.min(layer_earliest)));
     }
-    drop(layer_reader);
+    if let Some(layer_latest) = layer_latest {
+      latest = Some(latest.map_or(layer_latest, |l| l.max(layer_latest)));
+    }
 
     let (tl_earliest, tl_latest) = map_content.timeline_temporal_range();
     if let Some(tl_earliest) = tl_earliest {
@@ -734,7 +963,41 @@ impl Sidebar {
   }
 
   /// Display performance monitoring
-  fn show_performance_monitoring(ui: &mut egui::Ui, runtime_monitor: Option<&RuntimeMonitor>) {
+  fn show_performance_monitoring(
+    ui: &mut egui::Ui,
+    fps_stats: &FpsStats,
+    runtime_monitor: Option<&RuntimeMonitor>,
+  ) {
+    ui.horizontal(|ui| {
+      ui.label("FPS:");
+      if let Some(fps) = fps_stats.fps {
+        ui.label(
+          egui::RichText::new(format!("{fps:.1}"))
+            .strong()
+            .color(Self::fps_color(fps)),
+        );
+      } else {
+        ui.label(
+          egui::RichText::new("warming up")
+            .italics()
+            .color(egui::Color32::GRAY),
+        );
+      }
+    });
+
+    if let Some(frame_time_ms) = fps_stats.frame_time_ms {
+      ui.horizontal(|ui| {
+        ui.label("Frame time:");
+        ui.label(format!("{frame_time_ms:.1} ms"));
+      });
+    }
+
+    ui.add_space(4.0);
+    Self::show_fps_graph(ui, &fps_stats.history);
+
+    ui.add_space(8.0);
+    ui.separator();
+
     // Show runtime metrics if monitor is available
     if let Some(monitor) = runtime_monitor {
       let intervals: Vec<_> = monitor.intervals().take(1).collect();
@@ -771,6 +1034,87 @@ impl Sidebar {
     ui.add_space(4.0);
 
     Self::show_active_tasks(ui);
+  }
+
+  #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+  fn show_fps_graph(ui: &mut egui::Ui, samples: &[f64]) {
+    let graph_size = egui::vec2(ui.available_width().max(160.0), FPS_GRAPH_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(graph_size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    let graph_rect = rect.shrink2(egui::vec2(8.0, 7.0));
+
+    painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+    painter.rect_stroke(
+      rect,
+      4.0,
+      egui::Stroke::new(1.0, visuals.window_stroke().color),
+      egui::epaint::StrokeKind::Outside,
+    );
+
+    if samples.is_empty() {
+      painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "collecting FPS",
+        egui::FontId::proportional(11.0),
+        egui::Color32::GRAY,
+      );
+      return;
+    }
+
+    let max_fps = samples
+      .iter()
+      .copied()
+      .fold(60.0_f64, f64::max)
+      .min(FPS_GRAPH_MAX_FPS);
+    for marker in [30.0_f64, 60.0] {
+      if marker > max_fps {
+        continue;
+      }
+      let y = graph_rect.bottom() - graph_rect.height() * (marker / max_fps) as f32;
+      painter.line_segment(
+        [
+          egui::pos2(graph_rect.left(), y),
+          egui::pos2(graph_rect.right(), y),
+        ],
+        egui::Stroke::new(1.0, visuals.faint_bg_color),
+      );
+      painter.text(
+        egui::pos2(graph_rect.left() + 3.0, y - 2.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{marker:.0}"),
+        egui::FontId::monospace(9.0),
+        egui::Color32::GRAY,
+      );
+    }
+
+    let last_index = samples.len().saturating_sub(1).max(1);
+    let mut previous = None;
+    let stroke = egui::Stroke::new(
+      1.5,
+      Self::fps_color(samples.last().copied().unwrap_or_default()),
+    );
+    for (index, sample) in samples.iter().copied().enumerate() {
+      let x = graph_rect.left() + graph_rect.width() * (index as f32 / last_index as f32);
+      let fps = sample.clamp(0.0, max_fps);
+      let y = graph_rect.bottom() - graph_rect.height() * (fps / max_fps) as f32;
+      let point = egui::pos2(x, y);
+      if let Some(previous) = previous {
+        painter.line_segment([previous, point], stroke);
+      }
+      previous = Some(point);
+    }
+  }
+
+  fn fps_color(fps: f64) -> egui::Color32 {
+    if fps >= 50.0 {
+      egui::Color32::from_rgb(100, 180, 100)
+    } else if fps >= 30.0 {
+      egui::Color32::from_rgb(180, 180, 0)
+    } else {
+      egui::Color32::from_rgb(200, 100, 0)
+    }
   }
 
   /// Display active task list
@@ -880,7 +1224,13 @@ impl Sidebar {
     });
   }
 
-  fn ui(&mut self, ui: &mut egui::Ui, runtime_monitor: Option<&RuntimeMonitor>) {
+  fn ui(
+    &mut self,
+    ui: &mut egui::Ui,
+    fps_stats: &FpsStats,
+    runtime_monitor: Option<&RuntimeMonitor>,
+    map_layer_controls: &mut dyn FnMut(&mut egui::Ui),
+  ) {
     ui.vertical(|ui| {
       // Sidebar header with close button
       ui.horizontal(|ui| {
@@ -948,20 +1298,16 @@ impl Sidebar {
             .default_open(true)
             .show(ui, |ui| {
               ui.vertical(|ui| {
-                {
-                  let mut layer_reader = self.map_content.get_reader();
-                  for layer in layer_reader.get_layers() {
-                    layer.ui(ui);
-                  }
-                }
-                self.map_content.timeline_ui(ui);
+                map_layer_controls(ui);
+                self.map_content.layer_egui_controls(ui);
+                self.map_content.timeline_egui_controls(ui);
               });
             });
 
           egui::CollapsingHeader::new("📊 Performance Monitoring")
             .default_open(false)
             .show(ui, |ui| {
-              Self::show_performance_monitoring(ui, runtime_monitor);
+              Self::show_performance_monitoring(ui, fps_stats, runtime_monitor);
             });
         });
     });

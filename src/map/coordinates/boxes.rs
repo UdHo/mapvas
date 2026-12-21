@@ -159,26 +159,33 @@ pub fn tiles_in_box(nw: TileCoordinate, se: TileCoordinate) -> impl Iterator<Ite
   let num_tiles = 2u32.pow(nw_tile.zoom.into());
   let max_tile = num_tiles - 1;
 
-  // If the unwrapped x-span covers a full world or more, return all x tiles.
-  let x_span = se.x - nw.x;
+  // Normalize legacy wrapped boxes (`se.x < nw.x`) and unwrapped viewport boxes
+  // (`se.x >= num_tiles`) into one monotonic x range before applying modulo.
+  let mut se_x = se.x;
+  while se_x < nw.x {
+    se_x += num_tiles as f32;
+  }
 
-  let x_ranges: Vec<(u32, u32)> = if x_span >= num_tiles as f32 {
-    vec![(0, max_tile)]
-  } else if nw_tile.x <= se_tile.x {
-    vec![(nw_tile.x, se_tile.x)]
+  let x_span = se_x - nw.x;
+  let mut x_tiles: Vec<u32> = if x_span >= num_tiles as f32 {
+    (0..=max_tile).collect()
   } else {
-    vec![(nw_tile.x, max_tile), (0, se_tile.x)]
+    let x_start = nw.x.floor() as i32;
+    let x_end = se_x.floor() as i32;
+    (x_start..=x_end)
+      .map(|x| i64::from(x).rem_euclid(i64::from(num_tiles)) as u32)
+      .collect()
   };
+  x_tiles.sort_unstable();
+  x_tiles.dedup();
 
-  x_ranges
+  x_tiles
     .into_iter()
-    .flat_map(move |(x_start, x_end)| {
-      (x_start..=x_end).flat_map(move |x| {
-        (nw_tile.y..=se_tile.y).map(move |y| Tile {
-          x,
-          y,
-          zoom: nw_tile.zoom,
-        })
+    .flat_map(move |x| {
+      (nw_tile.y..=se_tile.y).map(move |y| Tile {
+        x,
+        y,
+        zoom: nw_tile.zoom,
       })
     })
     .filter(Tile::exists)
@@ -208,7 +215,8 @@ pub fn generate_preload_tiles(visible_tiles: &[Tile]) -> Vec<(Tile, TilePriority
 
   // Remove duplicates and sort by priority
   preload_tiles.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.zoom.cmp(&b.0.zoom)));
-  preload_tiles.dedup_by(|a, b| a.0 == b.0);
+  let mut seen: std::collections::HashSet<_> = visible_tiles.iter().copied().collect();
+  preload_tiles.retain(|(tile, _)| seen.insert(*tile));
 
   preload_tiles
 }
@@ -508,12 +516,26 @@ mod tests {
     let preload = generate_preload_tiles(&visible_tiles);
 
     // Should have surrounding tiles, parent, and children
-    assert!(!preload.is_empty());
+    assert_ne!(preload, []);
 
     // Check that we have different priorities
     let priorities: std::collections::HashSet<_> = preload.iter().map(|(_, p)| *p).collect();
     assert!(priorities.contains(&TilePriority::Adjacent)); // Surrounding tiles
     assert!(priorities.contains(&TilePriority::ZoomLevel)); // Parent and children
+  }
+
+  #[test]
+  fn preload_skips_visible_and_repeated_neighbors() {
+    let visible = Tile {
+      x: 1,
+      y: 1,
+      zoom: 2,
+    }
+    .children();
+    let mut seen: std::collections::HashSet<_> = visible.iter().copied().collect();
+    let preload = generate_preload_tiles(&visible);
+    assert!(preload.iter().all(|(tile, _)| seen.insert(*tile)));
+    assert!(preload.windows(2).all(|pair| pair[0].1 <= pair[1].1));
   }
 
   #[test]
@@ -543,6 +565,28 @@ mod tests {
     assert!(xs.contains(&31));
     assert!(xs.contains(&0));
     assert!(xs.contains(&1));
+  }
+
+  #[test]
+  fn tiles_in_box_wraps_unwrapped_viewport_with_same_modular_endpoint() {
+    // At zoom 2 there are four x tiles. A nearly world-wide viewport can start
+    // in tile 3 and end in the next world's tile 3; it still covers 0, 1, and 2.
+    let nw = TileCoordinate {
+      x: 3.7,
+      y: 1.0,
+      zoom: 2,
+    };
+    let se = TileCoordinate {
+      x: 7.5,
+      y: 1.0,
+      zoom: 2,
+    };
+
+    let tiles: Vec<_> = tiles_in_box(nw, se).collect();
+    assert_eq!(tiles.len(), 4);
+    let mut xs: Vec<_> = tiles.iter().map(|tile| tile.x).collect();
+    xs.sort_unstable();
+    assert_eq!(xs, vec![0, 1, 2, 3]);
   }
 
   #[test]

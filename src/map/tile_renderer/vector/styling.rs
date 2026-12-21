@@ -206,6 +206,15 @@ impl<'de> Deserialize<'de> for Rgb {
   }
 }
 
+/// Render-time styling for point labels.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaceLabelStyle {
+  pub text_color: Color,
+  pub show_marker: bool,
+  pub centered: bool,
+  pub max_point_zoom: Option<u8>,
+}
+
 /// Road styling configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoadStyle {
@@ -1087,6 +1096,11 @@ pub fn get_road_styling(
   feature_class: &str,
   tile_zoom: u8,
 ) -> (Color, f32, Color, f32) {
+  // OpenMapTiles supplies separate paths for text placement, not extra road strokes.
+  if layer_name == "transportation_name" {
+    let clear = Color::from_rgba8(0, 0, 0, 0);
+    return (clear, 0.0, clear, 0.0);
+  }
   let cfg = style_config();
 
   // Handle water features
@@ -1124,6 +1138,40 @@ pub fn get_road_styling(
   )
 }
 
+#[must_use]
+pub fn should_show_line_label(layer_name: &str, feature_class: &str, tile_zoom: u8) -> bool {
+  line_label_min_zoom(layer_name, feature_class).is_some_and(|min| tile_zoom >= min)
+}
+
+pub(crate) fn is_road_label_layer(layer_name: &str) -> bool {
+  matches!(
+    layer_name,
+    "road" | "roads" | "transportation" | "transportation_name" | "highway"
+  )
+}
+
+pub(crate) fn line_label_min_zoom(layer_name: &str, feature_class: &str) -> Option<u8> {
+  if matches!(layer_name, "water" | "waterway") {
+    return Some(10);
+  }
+  if !is_road_label_layer(layer_name) {
+    return None;
+  }
+  let min_zoom = match feature_class {
+    "motorway" | "trunk" => 11,
+    "primary" => 12,
+    "secondary" => 13,
+    "tertiary" => 14,
+    "minor" if layer_name == "transportation_name" => 15,
+    "service" | "minor" | "motorway_link" | "trunk_link" | "primary_link" | "secondary_link"
+    | "tertiary_link" => 16,
+    "path" | "footway" | "pedestrian" | "cycleway" => 17,
+    _ => 15,
+  };
+
+  Some(min_zoom)
+}
+
 /// Get font size for a place feature based on its type and importance
 #[must_use]
 pub fn get_place_font_size(
@@ -1152,32 +1200,165 @@ pub fn get_place_font_size(
   }
 }
 
-/// Check if a place feature should be shown at the given zoom level
+/// Get marker and text styling for a place feature.
 #[must_use]
-#[allow(clippy::match_same_arms)]
+pub fn get_place_label_style(feature_kind_detail: Option<&str>) -> PlaceLabelStyle {
+  let cfg = style_config();
+  if feature_kind_detail == Some("country") {
+    PlaceLabelStyle {
+      text_color: country_label_color(&cfg),
+      show_marker: false,
+      centered: true,
+      max_point_zoom: Some(7),
+    }
+  } else if matches!(feature_kind_detail, Some("city" | "locality")) {
+    place_label_style(cfg.place_label, Some(11))
+  } else if feature_kind_detail == Some("town") {
+    place_label_style(cfg.place_label, Some(13))
+  } else if feature_kind_detail == Some("village") {
+    place_label_style(cfg.place_label, Some(15))
+  } else {
+    place_label_style(cfg.place_label, None)
+  }
+}
+
+fn place_label_style(text_color: Rgb, max_point_zoom: Option<u8>) -> PlaceLabelStyle {
+  PlaceLabelStyle {
+    text_color: text_color.to_color(),
+    show_marker: true,
+    centered: false,
+    max_point_zoom,
+  }
+}
+
+/// Check if a place point label should still be shown at the live map zoom.
+#[must_use]
+pub fn should_show_place_point_label(max_point_zoom: Option<u8>, map_zoom: u8) -> bool {
+  max_point_zoom.is_none_or(|max_zoom| map_zoom <= max_zoom)
+}
+
+fn country_label_color(cfg: &StyleConfig) -> Color {
+  if color_luminance(cfg.background) < 96.0 {
+    Rgb::new(170, 170, 170).to_color()
+  } else {
+    Rgb::new(105, 105, 105).to_color()
+  }
+}
+
+fn color_luminance(color: Rgb) -> f32 {
+  0.2126 * f32::from(color.r) + 0.7152 * f32::from(color.g) + 0.0722 * f32::from(color.b)
+}
+
+impl VisibilityConfig {
+  pub(crate) fn place_min_zoom(
+    &self,
+    kind: Option<&str>,
+    rank: Option<i64>,
+    is_capital: bool,
+  ) -> Option<u8> {
+    if is_capital {
+      return Some(self.capital_min_zoom);
+    }
+    match kind? {
+      "country" => Some(self.country_min_zoom),
+      "city" | "locality" => match rank {
+        Some(..=14) => Some(self.city_rank_14_min_zoom),
+        Some(15) => Some(self.city_rank_15_min_zoom),
+        Some(16) => Some(self.city_rank_16_min_zoom),
+        Some(17) => Some(self.city_rank_17_min_zoom),
+        Some(_) => None,
+        None => Some(self.city_no_rank_min_zoom),
+      },
+      "town" => Some(self.town_min_zoom),
+      "village" => Some(self.village_min_zoom),
+      _ => None,
+    }
+  }
+}
+
+#[must_use]
 pub fn should_show_place(
   feature_kind_detail: Option<&str>,
   population_rank: Option<i64>,
   is_capital: bool,
   zoom: u8,
 ) -> bool {
-  let vis = &style_config().visibility;
+  style_config()
+    .visibility
+    .place_min_zoom(feature_kind_detail, population_rank, is_capital)
+    .is_some_and(|min_zoom| zoom >= min_zoom)
+}
 
-  match (feature_kind_detail, population_rank, is_capital, zoom) {
-    (_, _, true, z) if z >= vis.capital_min_zoom => true,
-    (Some("city"), Some(pr), _, z) if z < vis.city_rank_14_min_zoom => pr <= 14,
-    (Some("city"), Some(pr), _, z) if z < vis.city_rank_15_min_zoom => pr <= 15,
-    (Some("city"), Some(pr), _, z) if z < vis.city_rank_16_min_zoom => pr <= 16,
-    (Some("city"), Some(pr), _, z) if z >= vis.city_rank_17_min_zoom => pr <= 17,
-    (Some("city"), None, _, z) => z >= vis.city_no_rank_min_zoom,
-    (Some("locality"), Some(pr), _, z) if z < vis.city_rank_14_min_zoom => pr <= 14,
-    (Some("locality"), Some(pr), _, z) if z < vis.city_rank_15_min_zoom => pr <= 15,
-    (Some("locality"), Some(pr), _, z) if z < vis.city_rank_16_min_zoom => pr <= 16,
-    (Some("locality"), Some(pr), _, z) if z >= vis.city_rank_17_min_zoom => pr <= 17,
-    (Some("locality"), None, _, z) => z >= vis.city_no_rank_min_zoom,
-    (Some("town"), _, _, z) => z >= vis.town_min_zoom,
-    (Some("village"), _, _, z) => z >= vis.village_min_zoom,
-    (Some("country"), _, _, z) => z >= vis.country_min_zoom,
-    _ => false,
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn place_labels_start_at_their_configured_zoom() {
+    let vis = VisibilityConfig {
+      city_rank_17_min_zoom: 10,
+      ..Default::default()
+    };
+    assert_eq!(vis.place_min_zoom(Some("city"), Some(17), true), Some(3));
+    for (rank, zoom) in [(13, 5), (14, 5), (15, 7), (16, 9), (17, 10)] {
+      assert_eq!(
+        vis.place_min_zoom(Some("city"), Some(rank), false),
+        Some(zoom)
+      );
+      assert_eq!(
+        vis.place_min_zoom(Some("locality"), Some(rank), false),
+        Some(zoom)
+      );
+    }
+    assert_eq!(vis.place_min_zoom(Some("city"), None, false), Some(8));
+    assert_eq!(vis.place_min_zoom(Some("city"), Some(18), false), None);
+  }
+
+  #[test]
+  fn country_labels_are_markerless_and_muted() {
+    let style = get_place_label_style(Some("country"));
+
+    assert!(!style.show_marker);
+    assert!(style.centered);
+    assert_eq!(style.max_point_zoom, Some(7));
+  }
+
+  #[test]
+  fn city_labels_keep_marker_and_place_color() {
+    let style = get_place_label_style(Some("city"));
+
+    assert!(style.show_marker);
+    assert!(!style.centered);
+    assert_eq!(style.max_point_zoom, Some(11));
+  }
+
+  #[test]
+  fn broad_place_point_labels_hide_after_their_max_zoom() {
+    let city = get_place_label_style(Some("city"));
+    assert!(should_show_place_point_label(city.max_point_zoom, 11));
+    assert!(!should_show_place_point_label(city.max_point_zoom, 12));
+
+    let country = get_place_label_style(Some("country"));
+    assert!(should_show_place_point_label(country.max_point_zoom, 7));
+    assert!(!should_show_place_point_label(country.max_point_zoom, 8));
+
+    let default_label = get_place_label_style(Some("unknown"));
+    assert!(should_show_place_point_label(
+      default_label.max_point_zoom,
+      u8::MAX
+    ));
+  }
+
+  #[test]
+  fn country_label_color_is_neutral_for_light_and_dark_backgrounds() {
+    let color = country_label_color(&StyleConfig::default()).to_color_u8();
+    assert_eq!([color.red(), color.green(), color.blue()], [105, 105, 105]);
+
+    let dark = StyleConfig {
+      background: Rgb::new(20, 20, 20),
+      ..StyleConfig::default()
+    };
+    let color = country_label_color(&dark).to_color_u8();
+    assert_eq!([color.red(), color.green(), color.blue()], [170, 170, 170]);
   }
 }

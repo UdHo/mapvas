@@ -11,15 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
   map::{
-    coordinates::{BoundingBox, Coordinate},
+    coordinates::{BoundingBox, Coordinate, PixelCoordinate},
     geometry_collection::{Geometry, Metadata},
     map_event::{Layer as EventLayer, MapEvent},
-    mapvas_egui::layer::drawable::Drawable,
   },
   parser::{FileParser as _, Parsers},
 };
 
-use super::{Command, OoMCoordinates, ParameterUpdate, update_closest};
+use super::{Command, CommandGeometry, OoMCoordinates, ParameterUpdate, update_closest};
 
 #[derive(Serialize, Deserialize)]
 struct ExeCfg {
@@ -464,8 +463,9 @@ struct ExternalCommandCommon {
   response_rcv: Receiver<RawResponse>,
   last_request: std::time::Instant,
   last_update: std::time::Instant,
-  result: Option<Rc<dyn Drawable>>,
+  result: Option<CommandGeometry>,
   raw_response: Option<RawResponse>,
+  version: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -497,6 +497,7 @@ impl ExternalCommandCommon {
       last_update: std::time::Instant::now(),
       result: None,
       raw_response: None,
+      version: 0,
     }
   }
 
@@ -505,7 +506,7 @@ impl ExternalCommandCommon {
       .result
       .as_ref()
       .map(|r| r.bounding_box())
-      .unwrap_or_default()
+      .filter(BoundingBox::is_valid)
   }
 }
 
@@ -635,11 +636,7 @@ impl ExternalCommand {
 
     if !response.stdout.is_empty() {
       let available_width = (ui.available_width() - 80.0).max(30.0);
-      let stdout_preview = if response.stdout.len() > 100 {
-        format!("{}...", &response.stdout[..100].replace('\n', " "))
-      } else {
-        response.stdout.replace('\n', " ")
-      };
+      let stdout_preview = output_preview(&response.stdout);
 
       let (truncated_stdout, _was_truncated) =
         super::truncate_label_by_width(ui, &stdout_preview, available_width);
@@ -667,11 +664,7 @@ impl ExternalCommand {
 
     if !response.stderr.is_empty() {
       let available_width = (ui.available_width() - 80.0).max(30.0);
-      let stderr_preview = if response.stderr.len() > 100 {
-        format!("{}...", &response.stderr[..100].replace('\n', " "))
-      } else {
-        response.stderr.replace('\n', " ")
-      };
+      let stderr_preview = output_preview(&response.stderr);
 
       let (truncated_stderr, _was_truncated) =
         super::truncate_label_by_width(ui, &stderr_preview, available_width);
@@ -702,38 +695,8 @@ impl ExternalCommand {
     }
   }
 
-  fn display_geometry_info(ui: &mut egui::Ui, drawable: &dyn Drawable) {
-    if let Some(geometry) = drawable.as_geometry() {
-      Self::display_geometry_details(ui, geometry);
-    } else if let Some(bbox) = drawable.bounding_box() {
-      if bbox.is_valid() {
-        let center = bbox.center().as_wgs84();
-        let bbox_text = "Geometry bounding box:";
-        let available_width = (ui.available_width() - 80.0).max(30.0);
-        let (truncated_bbox, _) = super::truncate_label_by_width(ui, bbox_text, available_width);
-        ui.label(truncated_bbox);
-
-        let center_text = format!("  Center: {:.3}, {:.3}", center.lat, center.lon);
-        let (truncated_center, _) =
-          super::truncate_label_by_width(ui, &center_text, available_width);
-        ui.small(truncated_center);
-
-        let size_text = format!("  Size: {:.0}m × {:.0}m", bbox.width(), bbox.height());
-        let (truncated_size, _) = super::truncate_label_by_width(ui, &size_text, available_width);
-        ui.small(truncated_size);
-      } else {
-        let error_text = "Invalid geometry bounding box";
-        let available_width = (ui.available_width() - 80.0).max(30.0);
-        let (truncated_error, _) = super::truncate_label_by_width(ui, error_text, available_width);
-        ui.label(truncated_error);
-      }
-    } else {
-      let no_data_text = "No geometry data available";
-      let available_width = (ui.available_width() - 80.0).max(30.0);
-      let (truncated_no_data, _) =
-        super::truncate_label_by_width(ui, no_data_text, available_width);
-      ui.label(truncated_no_data);
-    }
+  fn display_geometry_info(ui: &mut egui::Ui, geometry: &Geometry<PixelCoordinate>) {
+    Self::display_geometry_details(ui, geometry);
   }
 
   #[allow(clippy::too_many_lines)]
@@ -1118,20 +1081,24 @@ impl Command for ExternalCommand {
   fn update_paramters(&mut self, parameters: ParameterUpdate) {
     if self.cmd.update(parameters) {
       self.common.last_update = std::time::Instant::now();
+      self.common.version = self.common.version.wrapping_add(1);
     }
   }
 
   fn run(&mut self) {
+    let mut changed = false;
     for el in self.common.rcv.try_iter() {
       if let MapEvent::Layer(EventLayer { id: _, geometries }) = el {
         if geometries.len() == 1 {
           self.common.result = Some(Rc::new(geometries[0].clone()));
+          changed = true;
         }
         if geometries.len() > 1 {
           self.common.result = Some(Rc::new(Geometry::GeometryCollection(
             geometries,
             Metadata::default(),
           )));
+          changed = true;
         }
       }
     }
@@ -1139,6 +1106,11 @@ impl Command for ExternalCommand {
     // Handle raw responses
     for response in self.common.response_rcv.try_iter() {
       self.common.raw_response = Some(response);
+      changed = true;
+    }
+
+    if changed {
+      self.common.version = self.common.version.wrapping_add(1);
     }
 
     if self.common.last_request > self.common.last_update
@@ -1152,10 +1124,11 @@ impl Command for ExternalCommand {
       .run(self.common.send.clone(), self.common.response_send.clone())
     {
       self.common.last_request = std::time::Instant::now();
+      self.common.version = self.common.version.wrapping_add(1);
     }
   }
 
-  fn result(&self) -> Box<dyn Iterator<Item = Rc<dyn Drawable>>> {
+  fn result(&self) -> Box<dyn Iterator<Item = CommandGeometry>> {
     Box::new(
       self
         .common
@@ -1163,7 +1136,7 @@ impl Command for ExternalCommand {
         .clone()
         .into_iter()
         .chain(self.cmd.coordinates().iter().map(|(_, coord)| {
-          let drawable: Rc<dyn Drawable> = match coord {
+          let geometry: CommandGeometry = match coord {
             OoMCoordinates::Coordinate(c) => Rc::new(Geometry::Point(*c, Metadata::default())),
             OoMCoordinates::Coordinates(coords) => Rc::new(Geometry::GeometryCollection(
               coords
@@ -1173,11 +1146,15 @@ impl Command for ExternalCommand {
               Metadata::default(),
             )),
           };
-          drawable
+          geometry
         }))
         .collect::<Vec<_>>()
         .into_iter(),
     )
+  }
+
+  fn geometry_version(&self) -> u64 {
+    self.common.version
   }
 
   fn is_locked(&self) -> bool {
@@ -1243,10 +1220,18 @@ impl Command for ExternalCommand {
   }
 }
 
+fn output_preview(output: &str) -> String {
+  if let Some((end, _)) = output.char_indices().nth(100) {
+    let mut preview = output[..end].replace('\n', " ");
+    preview.push_str("...");
+    preview
+  } else {
+    output.replace('\n', " ")
+  }
+}
+
 #[cfg(test)]
 mod tests {
-
-  use egui::Color32;
 
   use crate::{
     map::{
@@ -1259,6 +1244,20 @@ mod tests {
     },
     parser::{Parsers, TTJsonParser},
   };
+
+  #[test]
+  fn output_preview_keeps_complete_unicode_characters() {
+    let prefix = "a".repeat(99);
+    assert_eq!(
+      super::output_preview(&format!("{prefix}é!")),
+      format!("{prefix}é...")
+    );
+    assert_eq!(
+      super::output_preview(&format!("{prefix}é")),
+      format!("{prefix}é")
+    );
+    assert_eq!(super::output_preview("a\nb"), "a b");
+  }
 
   #[test]
   fn test_serialize_curl() {
@@ -1288,7 +1287,7 @@ mod tests {
       .into(),
       coordinate_template: "{lat},{lon}".to_string(),
       coordinates_template: "{lat},{lon}:".to_string(),
-      parser: Parsers::TTJson(TTJsonParser::new().with_color(Color(Color32::DARK_GREEN))),
+      parser: Parsers::TTJson(TTJsonParser::new().with_color(Color::DARK_GREEN)),
     };
 
     let cmd = ExternalCommand::new(ExCommand::Curl(curl));
@@ -1367,9 +1366,7 @@ mod tests {
       .into(),
       coordinate_template: "{lat},{lon}".to_string(),
       coordinates_template: "{lat},{lon}:".to_string(),
-      parser: Parsers::Grep(
-        crate::parser::GrepParser::new(false).with_color(Color(Color32::DARK_GREEN)),
-      ),
+      parser: Parsers::Grep(crate::parser::GrepParser::new(false).with_color(Color::DARK_GREEN)),
       executable: "echo".to_string(),
       args_templates: vec!["{origin}\n {destination}\n {via}".to_string()],
     };

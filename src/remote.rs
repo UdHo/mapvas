@@ -11,16 +11,85 @@ use std::{
 use tower_http::trace::{self, TraceLayer};
 
 use crate::{
-  map::{map_event::MapEvent, mapvas_egui::ParameterUpdate},
+  map::{ParameterUpdate, map_event::MapEvent},
   task_tracker::{TaskCategory, TaskGuard},
 };
 
-#[derive(serde::Serialize, Clone, Default)]
+trait RepaintRequester: Send + Sync {
+  fn request_repaint(&self);
+}
+
+struct EguiRepaintRequester {
+  ctx: egui::Context,
+}
+
+struct ChannelRepaintRequester {
+  sender: Sender<()>,
+}
+
+struct FnRepaintRequester {
+  request: Box<dyn Fn() + Send + Sync>,
+}
+
+impl RepaintRequester for EguiRepaintRequester {
+  fn request_repaint(&self) {
+    self.ctx.request_repaint();
+  }
+}
+
+impl RepaintRequester for ChannelRepaintRequester {
+  fn request_repaint(&self) {
+    let _ = self.sender.send(());
+  }
+}
+
+impl RepaintRequester for FnRepaintRequester {
+  fn request_repaint(&self) {
+    (self.request)();
+  }
+}
+
+#[derive(Clone)]
+pub struct RepaintSignal {
+  requester: Arc<dyn RepaintRequester>,
+}
+
+impl RepaintSignal {
+  #[must_use]
+  pub fn egui(ctx: egui::Context) -> Self {
+    Self {
+      requester: Arc::new(EguiRepaintRequester { ctx }),
+    }
+  }
+
+  #[must_use]
+  pub fn channel(sender: Sender<()>) -> Self {
+    Self {
+      requester: Arc::new(ChannelRepaintRequester { sender }),
+    }
+  }
+
+  #[must_use]
+  pub fn from_fn(request: impl Fn() + Send + Sync + 'static) -> Self {
+    Self {
+      requester: Arc::new(FnRepaintRequester {
+        request: Box::new(request),
+      }),
+    }
+  }
+
+  pub fn request_repaint(&self) {
+    self.requester.request_repaint();
+  }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct MapState {
+  pub clear_generation: u64,
   pub layers: Vec<LayerInfo>,
 }
 
-#[derive(serde::Serialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct LayerInfo {
   pub id: String,
   pub visible: bool,
@@ -77,10 +146,10 @@ async fn post_layer_handler(
     .send((body.id, body.visible))
     .inspect_err(|e| warn!("Failed to send layer_vis: {e}"))
     .ok();
-  let ctx = remote.update.clone();
+  let repaint = remote.repaint.clone();
   std::thread::spawn(move || {
     std::thread::sleep(std::time::Duration::from_millis(1));
-    ctx.request_repaint();
+    repaint.request_repaint();
   });
   "ok".to_string()
 }
@@ -95,10 +164,10 @@ async fn post_shape_handler(
     .send((layer_id, shape_idx, body.visible))
     .inspect_err(|e| warn!("Failed to send shape_vis: {e}"))
     .ok();
-  let ctx = remote.update.clone();
+  let repaint = remote.repaint.clone();
   std::thread::spawn(move || {
     std::thread::sleep(std::time::Duration::from_millis(1));
-    ctx.request_repaint();
+    repaint.request_repaint();
   });
   "ok".to_string()
 }
@@ -109,6 +178,16 @@ pub fn spawn_remote_runner(runtime: tokio::runtime::Runtime, remote: Remote) {
     runtime.block_on(async {
       remote_runner(remote).await;
     });
+  });
+}
+
+pub fn spawn_remote_runner_on_handle(
+  handle: impl std::borrow::Borrow<tokio::runtime::Handle>,
+  remote: Remote,
+) {
+  let _server_task = handle.borrow().spawn(async move {
+    log::info!("Mapcat server starting on shared runtime");
+    remote_runner(remote).await;
   });
 }
 
@@ -162,17 +241,13 @@ struct SetShapeVisible {
 #[derive(Clone)]
 pub struct Remote {
   pub layer: Sender<MapEvent>,
-  pub focus: Sender<MapEvent>,
-  pub clear: Sender<MapEvent>,
-  pub shutdown: Sender<MapEvent>,
-  pub screenshot: Sender<MapEvent>,
+  pub map_events: Sender<MapEvent>,
   pub command: Sender<ParameterUpdate>,
   pub layer_vis: Sender<(String, bool)>,
   pub shape_vis: Sender<(String, usize, bool)>,
   pub state: Arc<RwLock<MapState>>,
   pub shape_info: Arc<RwLock<std::collections::HashMap<String, Vec<ShapeInfo>>>>,
-  /// TODO: keep egui out of here.
-  pub update: egui::Context,
+  pub repaint: RepaintSignal,
 }
 
 impl Remote {
@@ -187,60 +262,60 @@ impl Remote {
       }
       MapEvent::Focus => {
         self
-          .focus
+          .map_events
           .send(MapEvent::Focus)
           .inspect_err(|e| warn!("Failed to send focus event: {e}"))
           .ok();
       }
       f @ MapEvent::FocusOn { .. } => {
         self
-          .focus
+          .map_events
           .send(f)
           .inspect_err(|e| warn!("Failed to send focus_on event: {e}"))
           .ok();
       }
       f @ MapEvent::FocusLayer { .. } => {
         self
-          .focus
+          .map_events
           .send(f)
           .inspect_err(|e| warn!("Failed to send focus_layer event: {e}"))
           .ok();
       }
       f @ MapEvent::FocusShape { .. } => {
         self
-          .focus
+          .map_events
           .send(f)
           .inspect_err(|e| warn!("Failed to send focus_shape event: {e}"))
           .ok();
       }
       MapEvent::Clear => {
         self
-          .clear
+          .map_events
           .send(MapEvent::Clear)
           .inspect_err(|e| warn!("Failed to send clear event: {e}"))
           .ok();
       }
-      MapEvent::Shutdown => {
+      e @ MapEvent::Shutdown => {
         self
-          .shutdown
-          .send(MapEvent::Shutdown)
+          .map_events
+          .send(e)
           .inspect_err(|e| warn!("Failed to send shutdown event: {e}"))
           .ok();
       }
       e @ MapEvent::Screenshot(_) => {
         // Send screenshot events through the main event channel for proper ordering
         self
-          .focus
+          .map_events
           .send(e)
           .inspect_err(|e| warn!("Failed to send screenshot event: {e}"))
           .ok();
       }
     }
     // Delay repaint request to avoid deadlock during UI event processing
-    let ctx = self.update.clone();
+    let repaint = self.repaint.clone();
     std::thread::spawn(move || {
       std::thread::sleep(std::time::Duration::from_millis(1));
-      ctx.request_repaint();
+      repaint.request_repaint();
     });
   }
 
@@ -280,39 +355,29 @@ mod tests {
   struct TestRemote {
     remote: Remote,
     layer_rx: mpsc::Receiver<MapEvent>,
-    focus_rx: mpsc::Receiver<MapEvent>,
-    clear_rx: mpsc::Receiver<MapEvent>,
-    shutdown_rx: mpsc::Receiver<MapEvent>,
+    map_events_rx: mpsc::Receiver<MapEvent>,
   }
 
   fn create_remote() -> TestRemote {
     let (layer_tx, layer_rx) = mpsc::channel();
-    let (focus_tx, focus_rx) = mpsc::channel();
-    let (clear_tx, clear_rx) = mpsc::channel();
-    let (shutdown_tx, shutdown_rx) = mpsc::channel();
-    let (screenshot_tx, _screenshot_rx) = mpsc::channel();
+    let (map_events_tx, map_events_rx) = mpsc::channel();
     let (command_tx, _command_rx) = mpsc::channel();
     let (layer_vis_tx, _layer_vis_rx) = mpsc::channel();
     let (shape_vis_tx, _shape_vis_rx) = mpsc::channel();
     let remote = Remote {
       layer: layer_tx,
-      focus: focus_tx,
-      clear: clear_tx,
-      shutdown: shutdown_tx,
-      screenshot: screenshot_tx,
+      map_events: map_events_tx,
       command: command_tx,
       layer_vis: layer_vis_tx,
       shape_vis: shape_vis_tx,
       state: Arc::new(RwLock::new(MapState::default())),
       shape_info: Arc::new(RwLock::new(std::collections::HashMap::new())),
-      update: egui::Context::default(),
+      repaint: RepaintSignal::egui(egui::Context::default()),
     };
     TestRemote {
       remote,
       layer_rx,
-      focus_rx,
-      clear_rx,
-      shutdown_rx,
+      map_events_rx,
     }
   }
 
@@ -333,7 +398,7 @@ mod tests {
     let t = create_remote();
     t.remote.handle_map_event(MapEvent::Focus);
     let received = t
-      .focus_rx
+      .map_events_rx
       .recv_timeout(std::time::Duration::from_secs(1))
       .unwrap();
     assert!(matches!(received, MapEvent::Focus));
@@ -348,7 +413,7 @@ mod tests {
     };
     t.remote.handle_map_event(event);
     let received = t
-      .focus_rx
+      .map_events_rx
       .recv_timeout(std::time::Duration::from_secs(1))
       .unwrap();
     assert!(matches!(received, MapEvent::FocusOn { .. }));
@@ -359,18 +424,18 @@ mod tests {
     let t = create_remote();
     t.remote.handle_map_event(MapEvent::Clear);
     let received = t
-      .clear_rx
+      .map_events_rx
       .recv_timeout(std::time::Duration::from_secs(1))
       .unwrap();
     assert!(matches!(received, MapEvent::Clear));
   }
 
   #[test]
-  fn handle_shutdown_event() {
+  fn handle_shutdown_event_goes_to_focus() {
     let t = create_remote();
     t.remote.handle_map_event(MapEvent::Shutdown);
     let received = t
-      .shutdown_rx
+      .map_events_rx
       .recv_timeout(std::time::Duration::from_secs(1))
       .unwrap();
     assert!(matches!(received, MapEvent::Shutdown));
@@ -382,7 +447,7 @@ mod tests {
     t.remote
       .handle_map_event(MapEvent::Screenshot(PathBuf::from("/tmp/test.png")));
     let received = t
-      .focus_rx
+      .map_events_rx
       .recv_timeout(std::time::Duration::from_secs(1))
       .unwrap();
     assert!(matches!(received, MapEvent::Screenshot(_)));

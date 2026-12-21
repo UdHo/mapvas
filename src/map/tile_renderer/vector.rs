@@ -11,6 +11,7 @@
 
 mod buildings;
 mod labels;
+pub(crate) mod metadata;
 mod places;
 mod roads;
 pub mod styling;
@@ -19,15 +20,18 @@ mod water;
 
 // Re-export key functions from submodules
 use labels::{calculate_path_length, render_text, render_text_along_path};
+use metadata::{
+  feature_is_national_capital, feature_string_property, label_feature_kind_detail,
+  label_population_rank,
+};
 use styling::{
-  background_color, get_fill_color, get_place_font_size, get_road_styling, should_show_place,
-  style_config,
+  background_color, get_fill_color, get_place_font_size, get_place_label_style, get_road_styling,
+  should_show_line_label, should_show_place, should_show_place_point_label, style_config,
 };
 
-use egui::ColorImage;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use super::{TileRenderError, TileRenderer};
+use super::{TileImage, TileRenderError, TileRenderer};
 use crate::map::coordinates::Tile;
 
 /// Vector tile renderer that parses MVT/PBF data and rasterizes it.
@@ -55,6 +59,7 @@ impl VectorTileRenderer {
     layer_index: usize,
     layer_name: &str,
     tile_zoom: u8,
+    label_zoom: u8,
     tile_size: u32,
   ) -> (
     Vec<(
@@ -102,85 +107,18 @@ impl VectorTileRenderer {
     for feature in features {
       feature_count += 1;
 
-      // Get the feature class/type for better color selection
-      let feature_class = feature
-        .properties
-        .as_ref()
-        .and_then(|props| props.get("class"))
-        .or_else(|| {
-          feature
-            .properties
-            .as_ref()
-            .and_then(|props| props.get("type"))
-        })
-        .and_then(|v| {
-          if let mvt_reader::feature::Value::String(s) = v {
-            Some(s.as_str())
-          } else {
-            None
-          }
-        })
-        .unwrap_or("");
-
-      // Extract name for labeling
-      let feature_name = feature
-        .properties
-        .as_ref()
-        .and_then(|props| {
-          props
-            .get("name")
-            .or_else(|| props.get("name:en"))
-            .or_else(|| props.get("name_en"))
-        })
-        .and_then(|v| {
-          if let mvt_reader::feature::Value::String(s) = v {
-            Some(s.as_str())
-          } else {
-            None
-          }
-        });
-
-      // Extract Protomaps-specific properties for filtering
-      let feature_kind = feature
-        .properties
-        .as_ref()
-        .and_then(|props| props.get("kind"))
-        .and_then(|v| {
-          if let mvt_reader::feature::Value::String(s) = v {
-            Some(s.as_str())
-          } else {
-            None
-          }
-        });
-
-      let feature_kind_detail = feature
-        .properties
-        .as_ref()
-        .and_then(|props| props.get("kind_detail"))
-        .and_then(|v| {
-          if let mvt_reader::feature::Value::String(s) = v {
-            Some(s.as_str())
-          } else {
-            None
-          }
-        });
-
-      let population_rank = feature
-        .properties
-        .as_ref()
-        .and_then(|props| props.get("population_rank"))
-        .and_then(|v| match v {
-          mvt_reader::feature::Value::UInt(n) => Some(*n as i64),
-          mvt_reader::feature::Value::Int(n) => Some(*n),
-          mvt_reader::feature::Value::SInt(n) => Some(*n),
-          _ => None,
-        });
-
-      let is_capital = feature
-        .properties
-        .as_ref()
-        .and_then(|props| props.get("capital"))
-        .is_some();
+      let feature_class = feature_string_property(&feature, &["class", "type"]).unwrap_or("");
+      let feature_name = feature_string_property(&feature, &["name", "name:en", "name_en"]);
+      let feature_kind = feature_string_property(&feature, &["kind"]);
+      let feature_kind_detail = label_feature_kind_detail(
+        layer_name,
+        feature_string_property(&feature, &["kind_detail"]),
+        feature_kind,
+        feature_class,
+      );
+      let population_rank =
+        label_population_rank(&feature, feature_kind_detail.unwrap_or(feature_class));
+      let is_capital = feature_is_national_capital(&feature);
 
       match &feature.geometry {
         geo_types::Geometry::Polygon(polygon) => {
@@ -222,20 +160,15 @@ impl VectorTileRenderer {
           line_count += 1;
 
           // For Protomaps roads layer: use 'kind_detail' which has the actual road type
-          let road_class = if layer_name == "roads" {
-            feature_kind_detail.unwrap_or(feature_kind.unwrap_or(feature_class))
-          } else {
-            feature_class
-          };
+          let road_class =
+            Self::line_feature_class(layer_name, feature_class, feature_kind, feature_kind_detail);
 
           Self::render_linestring_with_class(
             pixmap, line, layer_name, road_class, scale, tile_zoom,
           );
 
           // Collect water AND road features with names for labeling
-          if feature_name.is_some()
-            && (layer_name == "water" || layer_name == "waterway" || layer_name == "roads")
-          {
+          if feature_name.is_some() && should_show_line_label(layer_name, road_class, label_zoom) {
             line_labels.push((
               line.clone(),
               feature_name.unwrap().to_string(),
@@ -244,15 +177,16 @@ impl VectorTileRenderer {
           }
         }
         geo_types::Geometry::MultiLineString(multi) => {
-          for line in multi.iter() {
+          for (part, line) in multi.iter().enumerate() {
             line_count += 1;
 
             // For Protomaps roads layer: use 'kind_detail' which has the actual road type
-            let road_class = if layer_name == "roads" {
-              feature_kind_detail.unwrap_or(feature_kind.unwrap_or(feature_class))
-            } else {
-              feature_class
-            };
+            let road_class = Self::line_feature_class(
+              layer_name,
+              feature_class,
+              feature_kind,
+              feature_kind_detail,
+            );
 
             Self::render_linestring_with_class(
               pixmap, line, layer_name, road_class, scale, tile_zoom,
@@ -260,8 +194,8 @@ impl VectorTileRenderer {
 
             // Collect water and road features with names for labeling (only first line of multi)
             if feature_name.is_some()
-              && (layer_name == "water" || layer_name == "waterway" || layer_name == "roads")
-              && line_count == 1
+              && should_show_line_label(layer_name, road_class, label_zoom)
+              && part == 0
             {
               line_labels.push((
                 line.clone(),
@@ -446,31 +380,46 @@ impl VectorTileRenderer {
       // Get font size from centralized config
       let cfg = style_config();
       let base_font_size = get_place_font_size(feature_kind_detail, is_capital, population_rank);
+      let label_style = get_place_label_style(feature_kind_detail);
+      if !should_show_place_point_label(label_style.max_point_zoom, tile_zoom) {
+        return;
+      }
 
       // Scale font size based on tile resolution, but cap to prevent huge text
       let font_size =
         (base_font_size * (tile_size as f32 / 256.0)).min(cfg.font_sizes.max_font_size);
 
       // Draw small marker dot
-      let radius = cfg.markers.base_radius * (tile_size as f32 / 256.0).min(cfg.markers.max_radius);
-      let mut pb = PathBuilder::new();
-      pb.push_circle(x, y, radius);
+      let radius = if label_style.show_marker {
+        let radius =
+          cfg.markers.base_radius * (tile_size as f32 / 256.0).min(cfg.markers.max_radius);
+        let mut pb = PathBuilder::new();
+        pb.push_circle(x, y, radius);
 
-      if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(cfg.marker_dot.to_color());
-        paint.anti_alias = true;
-        pixmap.fill_path(
-          &path,
-          &paint,
-          tiny_skia::FillRule::Winding,
-          Transform::identity(),
-          None,
-        );
-      }
+        if let Some(path) = pb.finish() {
+          let mut paint = Paint::default();
+          paint.set_color(cfg.marker_dot.to_color());
+          paint.anti_alias = true;
+          pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+          );
+        }
+        radius
+      } else {
+        0.0
+      };
 
-      // Render text label offset to the right of the point
-      let text_x = x + radius + cfg.markers.text_offset_x;
+      let text_width =
+        label_text.chars().count() as f32 * font_size * cfg.font_sizes.char_width_ratio;
+      let text_x = if label_style.centered {
+        x - text_width * 0.5
+      } else {
+        x + radius + cfg.markers.text_offset_x
+      };
       let text_y = y + font_size / cfg.markers.text_vertical_center_factor;
 
       render_text(
@@ -479,14 +428,27 @@ impl VectorTileRenderer {
         text_x,
         text_y,
         font_size,
-        cfg.place_label.to_color(),
+        label_style.text_color,
       );
+    }
+  }
+
+  fn line_feature_class<'a>(
+    layer_name: &str,
+    feature_class: &'a str,
+    feature_kind: Option<&'a str>,
+    feature_kind_detail: Option<&'a str>,
+  ) -> &'a str {
+    if styling::is_road_label_layer(layer_name) {
+      feature_kind_detail.unwrap_or(feature_kind.unwrap_or(feature_class))
+    } else {
+      feature_class
     }
   }
 }
 
 impl TileRenderer for VectorTileRenderer {
-  fn render(&self, tile: &Tile, data: &[u8]) -> Result<ColorImage, TileRenderError> {
+  fn render(&self, tile: &Tile, data: &[u8]) -> Result<TileImage, TileRenderError> {
     self.render_scaled(tile, data, 1)
   }
 
@@ -500,9 +462,12 @@ impl TileRenderer for VectorTileRenderer {
     tile: &Tile,
     data: &[u8],
     scale: u32,
-  ) -> Result<ColorImage, TileRenderError> {
+  ) -> Result<TileImage, TileRenderError> {
     let start = std::time::Instant::now();
     let scaled_size = style_config().rendering.tile_size * scale;
+    let label_zoom = tile
+      .zoom
+      .saturating_add(u8::try_from(scale.max(1).ilog2()).expect("u32 logarithm fits u8"));
     log::info!(
       "VectorTileRenderer::render_scaled called for {tile:?}, data size: {} bytes, scale: {scale}x ({}x{})",
       data.len(),
@@ -572,6 +537,7 @@ impl TileRenderer for VectorTileRenderer {
           index,
           layer_name,
           tile.zoom,
+          label_zoom,
           scaled_size,
         );
         all_point_features.extend(point_features);
@@ -583,8 +549,15 @@ impl TileRenderer for VectorTileRenderer {
     for (index, name) in layer_names.iter().enumerate() {
       if !layer_order.contains(&name.as_str()) {
         log::info!("Rendering extra layer '{name}' at index {index}");
-        let (point_features, line_labels) =
-          Self::render_layer(&mut pixmap, &reader, index, name, tile.zoom, scaled_size);
+        let (point_features, line_labels) = Self::render_layer(
+          &mut pixmap,
+          &reader,
+          index,
+          name,
+          tile.zoom,
+          label_zoom,
+          scaled_size,
+        );
         all_point_features.extend(point_features);
         all_line_labels.extend(line_labels);
       }
@@ -640,7 +613,7 @@ impl TileRenderer for VectorTileRenderer {
       }
 
       // Different colors for roads vs water features
-      let (color, font_size_base) = if layer_name == "roads" {
+      let (color, font_size_base) = if styling::is_road_label_layer(&layer_name) {
         (cfg.road_label.to_color(), cfg.font_sizes.road_label)
       } else {
         (cfg.water_label.to_color(), cfg.font_sizes.water_label)
@@ -653,7 +626,8 @@ impl TileRenderer for VectorTileRenderer {
       let path_length = calculate_path_length(&scaled_coords);
 
       // Estimate text width
-      let estimated_text_width = name.len() as f32 * font_size * cfg.font_sizes.char_width_ratio;
+      let estimated_text_width =
+        name.chars().count() as f32 * font_size * cfg.font_sizes.char_width_ratio;
 
       // Skip if text is too long for the path
       if estimated_text_width > path_length * cfg.font_sizes.max_path_coverage {
@@ -683,7 +657,7 @@ impl TileRenderer for VectorTileRenderer {
       );
     }
 
-    // Convert pixmap to ColorImage
+    // Convert pixmap to TileImage
     let pixels = pixmap.data();
     let size = [scaled_size as usize, scaled_size as usize];
 
@@ -693,7 +667,7 @@ impl TileRenderer for VectorTileRenderer {
       total_time.checked_sub(parse_time).unwrap()
     );
 
-    Ok(ColorImage::from_rgba_unmultiplied(size, pixels))
+    Ok(TileImage::from_rgba_unmultiplied(size, pixels.to_vec()))
   }
 
   fn name(&self) -> &'static str {
@@ -771,16 +745,16 @@ mod tests {
     let result = renderer.render(&tile, &tile_data);
     assert!(result.is_ok(), "Rendering should succeed");
 
-    let color_image = result.unwrap();
+    let tile_image = result.unwrap();
 
     // Save as reference PNG
     let mut reference_path = test_artifacts_dir();
     reference_path.push("berlin_tile_15_17603_10747_reference.png");
 
-    // Convert ColorImage to image::RgbaImage
-    let width = color_image.width();
-    let height = color_image.height();
-    let pixels = color_image.as_raw();
+    // Convert TileImage to image::RgbaImage
+    let width = tile_image.width();
+    let height = tile_image.height();
+    let pixels = tile_image.as_raw();
 
     let img = image::RgbaImage::from_raw(width as u32, height as u32, pixels.to_vec())
       .expect("Failed to create image");
@@ -824,7 +798,7 @@ mod tests {
     let result = renderer.render(&tile, &tile_data);
     assert!(result.is_ok(), "Rendering should succeed");
 
-    let color_image = result.unwrap();
+    let tile_image = result.unwrap();
 
     // Load reference image
     let mut reference_path = test_artifacts_dir();
@@ -842,18 +816,18 @@ mod tests {
 
     // Compare dimensions
     assert_eq!(
-      color_image.width(),
+      tile_image.width(),
       reference_img.width() as usize,
       "Image width mismatch"
     );
     assert_eq!(
-      color_image.height(),
+      tile_image.height(),
       reference_img.height() as usize,
       "Image height mismatch"
     );
 
     // Compare pixels
-    let rendered_pixels = color_image.as_raw();
+    let rendered_pixels = tile_image.as_raw();
     let reference_pixels = reference_img.as_raw();
 
     let mut diff_count = 0;

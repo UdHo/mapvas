@@ -1,20 +1,20 @@
 use std::iter::once;
 use std::rc::Rc;
 
-use crate::map::coordinates::Coordinate;
+use crate::map::{color::Color, coordinates::Coordinate};
 use crate::map::{
   coordinates::{PixelCoordinate, distance_in_meters},
   geometry_collection::{Geometry, Metadata, Style},
-  mapvas_egui::layer::drawable::Drawable,
 };
 
-use super::{Command, ParameterUpdate, update_closest};
+use super::{Command, CommandGeometry, ParameterUpdate, update_closest};
 
 pub struct Ruler {
   origin: Option<PixelCoordinate>,
   destination: Option<PixelCoordinate>,
   locked: bool,
   visible: bool,
+  version: u64,
 }
 
 const ORIGIN: &str = "origin";
@@ -27,12 +27,14 @@ impl Default for Ruler {
       destination: None,
       locked: false,
       visible: true,
+      version: 0,
     }
   }
 }
 
 impl Command for Ruler {
   fn update_paramters(&mut self, parameters: ParameterUpdate) {
+    let previous = (self.origin, self.destination);
     match parameters {
       ParameterUpdate::Update(key, origin) if key == ORIGIN => self.origin = origin,
       ParameterUpdate::Update(key, destination) if key == DESTINATION => {
@@ -48,6 +50,9 @@ impl Command for Ruler {
       }
       ParameterUpdate::Update(_, _) => {}
     }
+    if previous != (self.origin, self.destination) {
+      self.version = self.version.wrapping_add(1);
+    }
   }
 
   fn register_keys(&self) -> Box<dyn Iterator<Item = &str> + '_> {
@@ -56,18 +61,18 @@ impl Command for Ruler {
 
   fn run(&mut self) {}
 
-  fn result(&self) -> Box<dyn Iterator<Item = Rc<dyn Drawable>>> {
+  fn result(&self) -> Box<dyn Iterator<Item = CommandGeometry>> {
     let mut geom = vec![];
     if let Some(origin) = self.origin {
       geom.push(Geometry::Point(
         origin,
-        Metadata::default().with_style(Style::default().with_color(egui::Color32::GREEN)),
+        Metadata::default().with_style(Style::default().with_color(Color::GREEN)),
       ));
     }
     if let Some(destination) = self.destination {
       geom.push(Geometry::Point(
         destination,
-        Metadata::default().with_style(Style::default().with_color(egui::Color32::RED)),
+        Metadata::default().with_style(Style::default().with_color(Color::RED)),
       ));
     }
     if let (Some(origin), Some(destination)) = (self.origin, self.destination) {
@@ -77,9 +82,13 @@ impl Command for Ruler {
         Metadata::default().with_label(format!("Dist: {dist:.2}m")),
       ));
     }
-    let drawable: Rc<dyn Drawable> =
+    let geometry: CommandGeometry =
       Rc::new(Geometry::GeometryCollection(geom, Metadata::default()));
-    Box::new(once(drawable))
+    Box::new(once(geometry))
+  }
+
+  fn geometry_version(&self) -> u64 {
+    self.version
   }
 
   fn locked(&mut self) -> &mut bool {

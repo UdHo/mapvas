@@ -2,13 +2,13 @@ use std::iter::once;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use egui::Color32;
 use itertools::Either;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::coordinates::{BoundingBox, Coordinate, PixelCoordinate, WGS84Coordinate};
-
-type Color = Color32;
+use super::{
+  color::Color,
+  coordinates::{BoundingBox, Coordinate, PixelCoordinate, WGS84Coordinate},
+};
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Style {
@@ -18,7 +18,7 @@ pub struct Style {
 }
 
 pub const DEFAULT_STYLE: Style = Style {
-  color: Some(Color32::BLUE),
+  color: Some(Color::BLUE),
   fill_color: None,
   visible: true,
 };
@@ -62,12 +62,12 @@ impl Style {
 
   #[must_use]
   pub fn color(&self) -> Color {
-    self.color.unwrap_or(Color32::BLUE)
+    self.color.unwrap_or(Color::BLUE)
   }
 
   #[must_use]
   pub fn fill_color(&self) -> Color {
-    self.fill_color.unwrap_or(Color32::TRANSPARENT)
+    self.fill_color.unwrap_or(Color::TRANSPARENT)
   }
 }
 
@@ -108,23 +108,23 @@ impl Label {
   #[must_use]
   pub fn short(&self) -> String {
     // For very long names, create a more compact version
-    if self.name.len() > 25 {
+    if self.name.chars().nth(25).is_some() {
       if let Some(arrow_pos) = self.name.find(" → ") {
         // Extract just the NodeId part: "Label NodeId: 284325" -> "NodeId: 284325"
         let before_arrow = &self.name[..arrow_pos];
         if let Some(node_pos) = before_arrow.find("NodeId: ") {
           let node_part = &before_arrow[node_pos..];
-          if node_part.len() <= 20 {
+          if node_part.chars().nth(20).is_none() {
             return node_part.to_string();
           }
         }
-        if before_arrow.len() <= 20 {
+        if before_arrow.chars().nth(20).is_none() {
           return before_arrow.to_string();
         }
       }
 
       // If no arrow or still too long, just truncate
-      format!("{}...", &self.name[..22])
+      format!("{:.22}...", self.name)
     } else {
       self.name.clone()
     }
@@ -464,7 +464,7 @@ mod tests {
     let red = Metadata {
       label: None,
       style: Some(Style {
-        color: Some(Color32::RED),
+        color: Some(Color::RED),
         fill_color: None,
         visible: false,
       }),
@@ -474,8 +474,8 @@ mod tests {
     let blue = Metadata {
       label: None,
       style: Some(Style {
-        color: Some(Color32::BLUE),
-        fill_color: Some(Color32::BLUE),
+        color: Some(Color::BLUE),
+        fill_color: Some(Color::BLUE),
         visible: true,
       }),
       heading: None,
@@ -484,8 +484,8 @@ mod tests {
     let green = Metadata {
       label: None,
       style: Some(Style {
-        color: Some(Color32::GREEN),
-        fill_color: Some(Color32::GREEN),
+        color: Some(Color::GREEN),
+        fill_color: Some(Color::GREEN),
         visible: true,
       }),
       heading: None,
@@ -570,6 +570,17 @@ mod tests {
   }
 
   #[test]
+  fn label_short_keeps_complete_unicode_characters() {
+    // The final é spans bytes 21..23.
+    let label = Label::from("12345678901234 Charité Berlin");
+    assert_eq!(label.short(), "12345678901234 Charité...");
+    let exact = "é".repeat(25);
+    assert_eq!(Label::from(exact.as_str()).short(), exact);
+    let arrow = Label::from("Université Charité → Berlin Mitte");
+    assert_eq!(arrow.short(), "Université Charité");
+  }
+
+  #[test]
   fn label_short_arrow_notation_extraction() {
     let label = Label::new("Label NodeId: 284325 → Target".to_string());
     assert_eq!(label.short(), "NodeId: 284325");
@@ -603,17 +614,17 @@ mod tests {
   #[test]
   fn style_defaults() {
     let s = Style::default();
-    assert_eq!(s.color(), Color32::BLUE);
-    assert_eq!(s.fill_color(), Color32::TRANSPARENT);
+    assert_eq!(s.color(), Color::BLUE);
+    assert_eq!(s.fill_color(), Color::TRANSPARENT);
   }
 
   #[test]
   fn style_builder_methods() {
     let s = Style::default()
-      .with_color(Color32::RED)
-      .with_fill_color(Color32::GREEN);
-    assert_eq!(s.color(), Color32::RED);
-    assert_eq!(s.fill_color(), Color32::GREEN);
+      .with_color(Color::RED)
+      .with_fill_color(Color::GREEN);
+    assert_eq!(s.color(), Color::RED);
+    assert_eq!(s.fill_color(), Color::GREEN);
 
     // Test with_visible via geometry visibility
     let hidden = Style::default().with_visible(false);
@@ -627,16 +638,16 @@ mod tests {
   #[test]
   fn style_overwrite_with_merging() {
     let base = Style::default()
-      .with_color(Color32::RED)
-      .with_fill_color(Color32::GREEN);
+      .with_color(Color::RED)
+      .with_fill_color(Color::GREEN);
     let overlay = Style {
-      color: Some(Color32::YELLOW),
+      color: Some(Color::YELLOW),
       fill_color: None,
       visible: true,
     };
     let result = base.overwrite_with(&overlay);
-    assert_eq!(result.color(), Color32::YELLOW);
-    assert_eq!(result.fill_color(), Color32::GREEN);
+    assert_eq!(result.color(), Color::YELLOW);
+    assert_eq!(result.fill_color(), Color::GREEN);
   }
 
   #[test]
