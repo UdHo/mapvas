@@ -239,10 +239,12 @@ impl TimelineLayer {
     }
   }
 
+  #[must_use]
   pub fn name(&self) -> &'static str {
     "Timeline"
   }
 
+  #[must_use]
   pub fn visible(&self) -> bool {
     self.properties.visible
   }
@@ -251,6 +253,7 @@ impl TimelineLayer {
     self.properties.visible = visible;
   }
 
+  #[must_use]
   pub fn get_temporal_range(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
     self.widget.get_time_range()
   }

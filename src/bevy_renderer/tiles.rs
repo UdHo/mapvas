@@ -272,6 +272,10 @@ enum BevyTileResult {
 }
 
 #[derive(Resource)]
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "Independent user toggles for tile rendering"
+)]
 pub struct BevyTileLayer {
   receiver: Mutex<Receiver<BevyTileResult>>,
   sender: Sender<BevyTileResult>,
@@ -319,7 +323,7 @@ impl BevyTileLayer {
         .map(Arc::new)
         .collect(),
       tile_loader_index: 0,
-      tile_providers: config.tile_provider.clone(),
+      tile_providers: config.tile_provider,
       tile_source: TileSource::All,
       visible: true,
       native_vector_tiles_enabled: true,
@@ -409,6 +413,10 @@ impl BevyTileLayer {
         .is_some_and(|loader| loader.tiles_downloading() > 0 || loader.tiles_queued() > 0)
   }
 
+  #[expect(
+    clippy::cast_possible_truncation,
+    reason = "The bounded egui slider formats an f32 as f64"
+  )]
   pub fn ui(&mut self, ui: &mut egui::Ui) {
     ui.collapsing("Tile Layer", |ui| {
       ui.checkbox(&mut self.visible, "visible");
@@ -510,60 +518,63 @@ impl BevyTileLayer {
       );
 
       ui.separator();
-      ui.label("Statistics:");
-      ui.horizontal(|ui| {
-        ui.label("Ideal zoom:");
-        ui.label(self.current_ideal_zoom.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("Request zoom:");
-        ui.label(self.current_request_zoom.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("Effective detail:");
-        ui.label(effective_tile_detail_factor_label(self.tile_detail_factor));
-      });
-      ui.horizontal(|ui| {
-        ui.label("Max zoom:");
-        ui.label(self.current_max_zoom.to_string());
-      });
-
-      ui.separator();
-      let tiles_downloading = self
-        .tile_loader()
-        .map_or(0, |loader| loader.tiles_downloading());
-      let tiles_queued = self.tile_loader().map_or(0, |loader| loader.tiles_queued());
-      let tiles_in_flight = self.in_flight_tiles.len();
-      let tiles_loaded = self.loaded_tiles.len();
-      let native_tiles_loaded = self.loaded_native_vector_tiles.len();
-      let tiles_rendering = tiles_in_flight.saturating_sub(tiles_downloading + tiles_queued);
-
-      ui.horizontal(|ui| {
-        ui.label("Tiles loaded:");
-        ui.label(tiles_loaded.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("GPU vector tiles:");
-        ui.label(native_tiles_loaded.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("Tiles downloading:");
-        ui.label(tiles_downloading.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("Tiles queued:");
-        ui.label(tiles_queued.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("Tiles in flight:");
-        ui.label(tiles_in_flight.to_string());
-      });
-      ui.horizontal(|ui| {
-        ui.label("Tiles rendering:");
-        ui.label(tiles_rendering.to_string());
-      });
-
+      self.statistics_ui(ui);
       self.debug_ui(ui);
+    });
+  }
+
+  fn statistics_ui(&self, ui: &mut egui::Ui) {
+    ui.label("Statistics:");
+    ui.horizontal(|ui| {
+      ui.label("Ideal zoom:");
+      ui.label(self.current_ideal_zoom.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("Request zoom:");
+      ui.label(self.current_request_zoom.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("Effective detail:");
+      ui.label(effective_tile_detail_factor_label(self.tile_detail_factor));
+    });
+    ui.horizontal(|ui| {
+      ui.label("Max zoom:");
+      ui.label(self.current_max_zoom.to_string());
+    });
+
+    ui.separator();
+    let tiles_downloading = self
+      .tile_loader()
+      .map_or(0, |loader| loader.tiles_downloading());
+    let tiles_queued = self.tile_loader().map_or(0, |loader| loader.tiles_queued());
+    let tiles_in_flight = self.in_flight_tiles.len();
+    let tiles_loaded = self.loaded_tiles.len();
+    let native_tiles_loaded = self.loaded_native_vector_tiles.len();
+    let tiles_rendering = tiles_in_flight.saturating_sub(tiles_downloading + tiles_queued);
+
+    ui.horizontal(|ui| {
+      ui.label("Tiles loaded:");
+      ui.label(tiles_loaded.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("GPU vector tiles:");
+      ui.label(native_tiles_loaded.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("Tiles downloading:");
+      ui.label(tiles_downloading.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("Tiles queued:");
+      ui.label(tiles_queued.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("Tiles in flight:");
+      ui.label(tiles_in_flight.to_string());
+    });
+    ui.horizontal(|ui| {
+      ui.label("Tiles rendering:");
+      ui.label(tiles_rendering.to_string());
     });
   }
 
@@ -696,7 +707,7 @@ impl BevyTileLayer {
     tiles_in_box(min_pos, max_pos).collect()
   }
 
-  fn request_tile(&mut self, tile: Tile, priority: TilePriority, runtime: tokio::runtime::Handle) {
+  fn request_tile(&mut self, tile: Tile, priority: TilePriority, runtime: &tokio::runtime::Handle) {
     if self.loaded_tiles.contains_key(&tile) || self.in_flight_tiles.contains(&tile) {
       return;
     }
@@ -740,16 +751,13 @@ impl BevyTileLayer {
         .submit(priority, move || renderer.render(&tile, &tile_data));
 
       let render_result = tokio::time::timeout(std::time::Duration::from_secs(30), render_rx).await;
-      let image = match render_result {
-        Ok(Ok(Ok(image))) => image,
-        _ => {
-          send_tile_result(
-            &sender,
-            &wakeup,
-            BevyTileResult::Failed { generation, tile },
-          );
-          return;
-        }
+      let Ok(Ok(Ok(image))) = render_result else {
+        send_tile_result(
+          &sender,
+          &wakeup,
+          BevyTileResult::Failed { generation, tile },
+        );
+        return;
       };
 
       send_tile_result(
@@ -769,7 +777,7 @@ impl BevyTileLayer {
     &mut self,
     tile: Tile,
     priority: TilePriority,
-    runtime: tokio::runtime::Handle,
+    runtime: &tokio::runtime::Handle,
   ) {
     let Some(tile_loader) = self.tile_loader() else {
       return;
@@ -837,12 +845,9 @@ impl BevyTileLayer {
       });
 
       let render_result = tokio::time::timeout(std::time::Duration::from_mins(1), render_rx).await;
-      let image = match render_result {
-        Ok(Ok(Ok(image))) => image,
-        _ => {
-          send_failed_tiles(&sender, &wakeup, generation, &child_tiles);
-          return;
-        }
+      let Ok(Ok(Ok(image))) = render_result else {
+        send_failed_tiles(&sender, &wakeup, generation, &child_tiles);
+        return;
       };
 
       for (tile, image) in child_tiles
@@ -867,7 +872,7 @@ impl BevyTileLayer {
     &mut self,
     tile: Tile,
     priority: TilePriority,
-    runtime: tokio::runtime::Handle,
+    runtime: &tokio::runtime::Handle,
   ) {
     let Some(tile) = self.native_vector_request_tile(tile) else {
       return;
@@ -913,16 +918,13 @@ impl BevyTileLayer {
       });
 
       let render_result = tokio::time::timeout(std::time::Duration::from_secs(30), render_rx).await;
-      let content = match render_result {
-        Ok(Ok(Ok(content))) => content,
-        _ => {
-          send_tile_result(
-            &sender,
-            &wakeup,
-            BevyTileResult::Failed { generation, tile },
-          );
-          return;
-        }
+      let Ok(Ok(Ok(content))) = render_result else {
+        send_tile_result(
+          &sender,
+          &wakeup,
+          BevyTileResult::Failed { generation, tile },
+        );
+        return;
       };
 
       send_tile_result(

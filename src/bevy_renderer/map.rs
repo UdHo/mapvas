@@ -43,7 +43,11 @@ impl BevyMapViewport {
   }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "Tracks independent mouse button and click states"
+)]
 pub struct BevyMapControl {
   dragging: bool,
   last_cursor_pos: Option<PixelPosition>,
@@ -73,29 +77,13 @@ pub enum BevyMapAction {
   TransformChanged(Transform),
 }
 
+#[derive(Clone, Copy)]
 pub enum BevyMapShortcut {
   Clear,
   FocusAll,
   Paste,
   Copy,
   Screenshot,
-}
-
-impl Default for BevyMapControl {
-  fn default() -> Self {
-    Self {
-      dragging: false,
-      last_cursor_pos: None,
-      hover_pos: None,
-      pointer_blocking_rects: Vec::new(),
-      last_left_click: None,
-      left_drag_moved: false,
-      suppress_left_click_action: false,
-      secondary_drag_start: None,
-      secondary_drag_moved: false,
-      actions: Vec::new(),
-    }
-  }
 }
 
 impl BevyMapControl {
@@ -146,6 +134,11 @@ impl BevyMapControl {
   }
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  clippy::too_many_arguments,
+  reason = "Bevy injects system parameters by value"
+)]
 fn bevy_map_input(
   mut control: ResMut<BevyMapControl>,
   viewport: Res<BevyMapViewport>,
@@ -193,11 +186,63 @@ fn bevy_map_input(
     control.suppress_left_click_action = false;
     control.secondary_drag_start = None;
     control.secondary_drag_moved = false;
+  } else {
+    changed = handle_primary_button(
+      &mut control,
+      &buttons,
+      cursor,
+      cursor_in_viewport,
+      time.elapsed_secs_f64(),
+      &mut transform,
+    );
+    handle_secondary_button(
+      &mut control,
+      &buttons,
+      cursor,
+      cursor_in_viewport,
+      transform,
+    );
   }
 
-  if !egui_pointer_blocked && buttons.just_pressed(MouseButton::Left) && cursor_in_viewport {
+  if !egui_pointer_blocked
+    && cursor_in_viewport
+    && scroll.delta.y != 0.0
+    && let Some(cursor) = cursor
+  {
+    let zoom_delta = (scroll.delta.y + 1.0).clamp(0.8, 1.4).sqrt();
+    if zoom_with_center(&mut transform, zoom_delta, cursor) {
+      changed = true;
+    }
+  }
+
+  if !egui_wants_input.wants_any_keyboard_input() {
+    changed |= handle_map_keys(
+      &mut control,
+      &keys,
+      time.delta_secs(),
+      viewport,
+      &mut transform,
+    );
+  }
+
+  if changed {
+    fit_to_screen(&mut transform, viewport.rect);
+    control
+      .actions
+      .push(BevyMapAction::TransformChanged(transform));
+  }
+}
+
+fn handle_primary_button(
+  control: &mut BevyMapControl,
+  buttons: &ButtonInput<MouseButton>,
+  cursor: Option<PixelPosition>,
+  cursor_in_viewport: bool,
+  now: f64,
+  transform: &mut Transform,
+) -> bool {
+  if buttons.just_pressed(MouseButton::Left) && cursor_in_viewport {
     if let Some(current) = cursor {
-      let now = time.elapsed_secs_f64();
       if let Some((previous, previous_time)) = control.last_left_click {
         let interval = now - previous_time;
         let distance = pixel_distance(current, previous);
@@ -219,8 +264,7 @@ fn bevy_map_input(
     control.last_cursor_pos = cursor;
   }
   if buttons.just_released(MouseButton::Left) {
-    if !egui_pointer_blocked
-      && cursor_in_viewport
+    if cursor_in_viewport
       && let Some(cursor) = cursor
       && control.is_click_at(cursor)
     {
@@ -234,7 +278,6 @@ fn bevy_map_input(
     control.last_cursor_pos = cursor;
   }
   if control.dragging
-    && !egui_pointer_blocked
     && buttons.pressed(MouseButton::Left)
     && let (Some(last), Some(current)) = (control.last_cursor_pos, cursor)
   {
@@ -247,16 +290,25 @@ fn bevy_map_input(
       control.last_left_click = None;
       transform.translate(delta);
       control.last_cursor_pos = Some(current);
-      changed = true;
+      return true;
     }
   }
 
-  if !egui_pointer_blocked && buttons.just_pressed(MouseButton::Right) && cursor_in_viewport {
+  false
+}
+
+fn handle_secondary_button(
+  control: &mut BevyMapControl,
+  buttons: &ButtonInput<MouseButton>,
+  cursor: Option<PixelPosition>,
+  cursor_in_viewport: bool,
+  transform: Transform,
+) {
+  if buttons.just_pressed(MouseButton::Right) && cursor_in_viewport {
     control.secondary_drag_start = cursor;
     control.secondary_drag_moved = false;
   }
-  if !egui_pointer_blocked
-    && buttons.pressed(MouseButton::Right)
+  if buttons.pressed(MouseButton::Right)
     && let (Some(start), Some(current)) = (control.secondary_drag_start, cursor)
   {
     let delta = pixel_delta(start, current);
@@ -274,7 +326,6 @@ fn bevy_map_input(
   if buttons.just_released(MouseButton::Right) {
     if let Some(start) = control.secondary_drag_start.take()
       && !control.secondary_drag_moved
-      && !egui_pointer_blocked
       && cursor_in_viewport
     {
       control
@@ -286,79 +337,54 @@ fn bevy_map_input(
     control.secondary_drag_start = None;
     control.secondary_drag_moved = false;
   }
+}
 
-  if !egui_pointer_blocked
-    && cursor_in_viewport
-    && scroll.delta.y != 0.0
-    && let Some(cursor) = cursor
+fn handle_map_keys(
+  control: &mut BevyMapControl,
+  keys: &ButtonInput<KeyCode>,
+  delta_secs: f32,
+  viewport: MapViewport,
+  transform: &mut Transform,
+) -> bool {
+  let mut changed = false;
+  let mut pan = PixelPosition { x: 0.0, y: 0.0 };
+  let pan_delta = KEY_PAN_SPEED * delta_secs;
+  if keys.pressed(KeyCode::ArrowDown) {
+    pan.y -= pan_delta;
+  }
+  if keys.pressed(KeyCode::ArrowLeft) {
+    pan.x += pan_delta;
+  }
+  if keys.pressed(KeyCode::ArrowRight) {
+    pan.x -= pan_delta;
+  }
+  if keys.pressed(KeyCode::ArrowUp) {
+    pan.y += pan_delta;
+  }
+  if pan.x != 0.0 || pan.y != 0.0 {
+    transform.translate(pan);
+    changed = true;
+  }
+  if keys.just_pressed(KeyCode::Minus) && zoom_with_center(transform, 0.9, center(viewport)) {
+    changed = true;
+  }
+  if (keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadEqual))
+    && zoom_with_center(transform, 1.0 / 0.9, center(viewport))
   {
-    let zoom_delta = (scroll.delta.y + 1.0).clamp(0.8, 1.4).sqrt();
-    if zoom_with_center(&mut transform, zoom_delta, cursor) {
-      changed = true;
+    changed = true;
+  }
+  for (key, shortcut) in [
+    (KeyCode::Delete, BevyMapShortcut::Clear),
+    (KeyCode::KeyF, BevyMapShortcut::FocusAll),
+    (KeyCode::KeyV, BevyMapShortcut::Paste),
+    (KeyCode::KeyC, BevyMapShortcut::Copy),
+    (KeyCode::KeyS, BevyMapShortcut::Screenshot),
+  ] {
+    if keys.just_pressed(key) {
+      control.actions.push(BevyMapAction::Shortcut(shortcut));
     }
   }
-
-  if !egui_wants_input.wants_any_keyboard_input() {
-    let mut pan = PixelPosition { x: 0.0, y: 0.0 };
-    let pan_delta = KEY_PAN_SPEED * time.delta_secs();
-    if keys.pressed(KeyCode::ArrowDown) {
-      pan.y -= pan_delta;
-    }
-    if keys.pressed(KeyCode::ArrowLeft) {
-      pan.x += pan_delta;
-    }
-    if keys.pressed(KeyCode::ArrowRight) {
-      pan.x -= pan_delta;
-    }
-    if keys.pressed(KeyCode::ArrowUp) {
-      pan.y += pan_delta;
-    }
-    if pan.x != 0.0 || pan.y != 0.0 {
-      transform.translate(pan);
-      changed = true;
-    }
-    if keys.just_pressed(KeyCode::Minus) && zoom_with_center(&mut transform, 0.9, center(viewport))
-    {
-      changed = true;
-    }
-    if (keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadEqual))
-      && zoom_with_center(&mut transform, 1.0 / 0.9, center(viewport))
-    {
-      changed = true;
-    }
-    if keys.just_pressed(KeyCode::Delete) {
-      control
-        .actions
-        .push(BevyMapAction::Shortcut(BevyMapShortcut::Clear));
-    }
-    if keys.just_pressed(KeyCode::KeyF) {
-      control
-        .actions
-        .push(BevyMapAction::Shortcut(BevyMapShortcut::FocusAll));
-    }
-    if keys.just_pressed(KeyCode::KeyV) {
-      control
-        .actions
-        .push(BevyMapAction::Shortcut(BevyMapShortcut::Paste));
-    }
-    if keys.just_pressed(KeyCode::KeyC) {
-      control
-        .actions
-        .push(BevyMapAction::Shortcut(BevyMapShortcut::Copy));
-    }
-    if keys.just_pressed(KeyCode::KeyS) {
-      control
-        .actions
-        .push(BevyMapAction::Shortcut(BevyMapShortcut::Screenshot));
-    }
-  }
-
-  if changed {
-    fit_to_screen(&mut transform, viewport.rect);
-    control
-      .actions
-      .push(BevyMapAction::TransformChanged(transform));
-  }
+  changed
 }
 
 fn cursor_pos(window: &Window) -> Option<PixelPosition> {

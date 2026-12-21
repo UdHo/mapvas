@@ -170,7 +170,7 @@ fn rasterize_geo_tile_to_image(
 
   // tiny_skia stores premultiplied RGBA; un-premultiply before handing to egui.
   let mut straight = Vec::with_capacity(pixmap.data().len());
-  for p in pixmap.data().chunks_exact(4) {
+  for p in pixmap.data().as_chunks::<4>().0 {
     let a = p[3];
     if a == 0 {
       straight.extend_from_slice(&[0, 0, 0, 0]);
@@ -413,9 +413,7 @@ impl ShapeLayer {
       .as_secs_f64();
     let time_since_creation = current_time - creation_time;
 
-    let screen_pos = if time_since_creation < 0.5 {
-      click_pos
-    } else if self.current_transform.is_invalid() {
+    let screen_pos = if time_since_creation < 0.5 || self.current_transform.is_invalid() {
       click_pos
     } else {
       let pixel_pos = self.current_transform.apply(click_world_coord);

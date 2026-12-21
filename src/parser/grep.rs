@@ -565,6 +565,6 @@ mod tests {
   fn parse_googlepolyline_decodes(#[case] poly: &str) {
     let coords: Vec<_> = GrepParser::parse_googlepolyline(poly).collect();
     assert_eq!(coords.len(), 1, "expected polyline to decode: {poly}");
-    assert!(!coords[0].is_empty());
+    assert_ne!(coords[0], []);
   }
 }

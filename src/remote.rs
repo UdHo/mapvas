@@ -181,8 +181,11 @@ pub fn spawn_remote_runner(runtime: tokio::runtime::Runtime, remote: Remote) {
   });
 }
 
-pub fn spawn_remote_runner_on_handle(handle: tokio::runtime::Handle, remote: Remote) {
-  let _server_task = handle.spawn(async move {
+pub fn spawn_remote_runner_on_handle(
+  handle: impl std::borrow::Borrow<tokio::runtime::Handle>,
+  remote: Remote,
+) {
+  let _server_task = handle.borrow().spawn(async move {
     log::info!("Mapcat server starting on shared runtime");
     remote_runner(remote).await;
   });

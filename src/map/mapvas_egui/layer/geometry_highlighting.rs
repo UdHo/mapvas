@@ -228,7 +228,7 @@ pub fn rasterize_highlighted_polygons(
 
   // tiny-skia stores premultiplied RGBA; un-premultiply for ColorImage.
   let mut straight = Vec::with_capacity(pixmap.data().len());
-  for p in pixmap.data().chunks_exact(4) {
+  for p in pixmap.data().as_chunks::<4>().0 {
     let a = p[3];
     if a == 0 {
       straight.extend_from_slice(&[0, 0, 0, 0]);

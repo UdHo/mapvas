@@ -17,6 +17,10 @@ const DEFAULT_URL: &str = "http://localhost:12345";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Generate synthetic mapvas geometry load")]
+#[expect(
+  clippy::struct_excessive_bools,
+  reason = "Independent command-line switches"
+)]
 struct Args {
   /// mapvas remote endpoint base URL.
   #[arg(long, default_value = DEFAULT_URL)]
@@ -117,8 +121,7 @@ async fn main() {
   ensure_mapvas_is_reachable(&client, &endpoint).await;
 
   let started = Instant::now();
-  let mut sent_chunks = 0usize;
-  let mut sent_geometries = 0usize;
+  let mut progress = Progress::default();
 
   if args.reset {
     let clear_generation = current_clear_generation(&client, &endpoint).await;
@@ -132,8 +135,6 @@ async fn main() {
     .await;
   }
 
-  let pause = Duration::from_millis(args.pause_ms);
-
   let point_style = loadtest_point_style();
   let line_style = Style::default().with_color(Color::BLUE);
   let polygon_style = Style::default()
@@ -145,10 +146,8 @@ async fn main() {
     &endpoint,
     format!("{}-points", args.layer_prefix),
     args.points,
-    args.chunk_size,
-    pause,
-    &mut sent_chunks,
-    &mut sent_geometries,
+    &args,
+    &mut progress,
     |index| generate_point(index, &args, point_style.clone()),
   )
   .await;
@@ -158,10 +157,8 @@ async fn main() {
     &endpoint,
     format!("{}-lines", args.layer_prefix),
     args.lines,
-    args.chunk_size,
-    pause,
-    &mut sent_chunks,
-    &mut sent_geometries,
+    &args,
+    &mut progress,
     |index| generate_line(index, &args, line_style.clone()),
   )
   .await;
@@ -171,10 +168,8 @@ async fn main() {
     &endpoint,
     format!("{}-polygons", args.layer_prefix),
     args.polygons,
-    args.chunk_size,
-    pause,
-    &mut sent_chunks,
-    &mut sent_geometries,
+    &args,
+    &mut progress,
     |index| generate_polygon(index, &args, polygon_style.clone()),
   )
   .await;
@@ -183,10 +178,20 @@ async fn main() {
     send_event(&client, &endpoint, &MapEvent::Focus).await;
   }
 
+  let Progress {
+    sent_chunks,
+    sent_geometries,
+  } = progress;
   println!(
     "sent {sent_geometries} geometries in {sent_chunks} chunks in {:.2}s",
     started.elapsed().as_secs_f64()
   );
+}
+
+#[derive(Default)]
+struct Progress {
+  sent_chunks: usize,
+  sent_geometries: usize,
 }
 
 async fn send_generated_chunks(
@@ -194,12 +199,16 @@ async fn send_generated_chunks(
   endpoint: &str,
   layer_id: String,
   count: usize,
-  chunk_size: usize,
-  pause: Duration,
-  sent_chunks: &mut usize,
-  sent_geometries: &mut usize,
+  args: &Args,
+  progress: &mut Progress,
   mut generate: impl FnMut(usize) -> Geometry<PixelCoordinate>,
 ) {
+  let chunk_size = args.chunk_size;
+  let pause = Duration::from_millis(args.pause_ms);
+  let Progress {
+    sent_chunks,
+    sent_geometries,
+  } = progress;
   for chunk_start in (0..count).step_by(chunk_size) {
     let chunk_end = (chunk_start + chunk_size).min(count);
     let geometries = (chunk_start..chunk_end)
@@ -238,6 +247,10 @@ fn loadtest_point_style() -> Style {
     .with_fill_color(point_color)
 }
 
+#[expect(
+  clippy::cast_precision_loss,
+  reason = "Synthetic geometry uses approximate f32 coordinates"
+)]
 fn generate_line(index: usize, args: &Args, style: Style) -> Geometry<PixelCoordinate> {
   let center = generated_wgs84(index, args);
   let mid = (args.line_points.saturating_sub(1)) as f32 * 0.5;
@@ -255,6 +268,10 @@ fn generate_line(index: usize, args: &Args, style: Style) -> Geometry<PixelCoord
   Geometry::LineString(points, metadata(args, "line", index, style))
 }
 
+#[expect(
+  clippy::cast_precision_loss,
+  reason = "Synthetic geometry uses approximate f32 coordinates"
+)]
 fn generate_polygon(index: usize, args: &Args, style: Style) -> Geometry<PixelCoordinate> {
   let center = generated_wgs84(index, args);
   let radius = args.extent_degrees.max(0.0001) / 650.0;
@@ -299,6 +316,10 @@ fn generated_wgs84(index: usize, args: &Args) -> WGS84Coordinate {
   )
 }
 
+#[expect(
+  clippy::cast_precision_loss,
+  reason = "Synthetic geometry uses approximate f32 coordinates"
+)]
 fn halton(mut index: usize, base: usize) -> f32 {
   let mut factor = 1.0_f32;
   let mut value = 0.0_f32;

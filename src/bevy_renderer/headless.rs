@@ -57,6 +57,14 @@ pub enum BevyHeadlessRenderError {
   RendererPanicked(String),
 }
 
+#[expect(
+  clippy::cast_precision_loss,
+  reason = "GPU texture dimensions fit exactly in f32 screen coordinates"
+)]
+fn headless_surface(width: u32, height: u32) -> BevyRenderSurface {
+  BevyRenderSurface::new(width as f32, height as f32)
+}
+
 pub struct BevyHeadlessRenderer {
   config: Config,
   wait_for_tiles: bool,
@@ -100,6 +108,10 @@ impl BevyHeadlessRenderer {
     self
   }
 
+  /// Render the map events into an RGBA image.
+  ///
+  /// # Errors
+  /// Returns an error if GPU setup, rendering, capture or image conversion fails.
   pub fn render(
     &self,
     events: &[MapEvent],
@@ -138,7 +150,7 @@ impl BevyHeadlessRenderer {
           capture_sender,
         ))
         .insert_resource(ClearColor(self.clear_color))
-        .insert_resource(BevyRenderSurface::new(width as f32, height as f32))
+        .insert_resource(headless_surface(width, height))
         .insert_resource(BevyTileRuntime(runtime_handle))
         .insert_resource(tile_layer)
         .add_plugins(
@@ -214,16 +226,21 @@ impl BevyHeadlessState {
   }
 
   fn rect(&self) -> PixelRect {
+    let surface = headless_surface(self.width, self.height);
     PixelRect::from_min_size(
       PixelPosition { x: 0.0, y: 0.0 },
       PixelPosition {
-        x: self.width as f32,
-        y: self.height as f32,
+        x: surface.width(),
+        y: surface.height(),
       },
     )
   }
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
 fn setup_headless_camera(
   mut commands: Commands,
   mut images: ResMut<Assets<Image>>,
@@ -305,6 +322,10 @@ fn drive_headless_map_frame(
   );
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
 fn receive_capture(
   receiver: Receiver<Result<image::RgbaImage, BevyHeadlessRenderError>>,
 ) -> Result<image::RgbaImage, BevyHeadlessRenderError> {
@@ -436,10 +457,7 @@ mod scroll_bench {
     let Some(mut vp) = motion.base else {
       return;
     };
-    let center = PixelPosition {
-      x: width() as f32 / 2.0,
-      y: height() as f32 / 2.0,
-    };
+    let center = vp.center();
     let factor = motion.zoom.max(1.0);
     vp.transform.zoom *= factor;
     vp.transform.trans.x = center.x - (center.x - vp.transform.trans.x) * factor + motion.pan_x;
@@ -468,17 +486,18 @@ mod scroll_bench {
   fn stats(label: &str, frames: &mut [f64]) {
     frames.sort_by(f64::total_cmp);
     let n = frames.len();
-    let mean = frames.iter().sum::<f64>() / n as f64;
-    let pct = |p: f64| frames[((n as f64 - 1.0) * p).round() as usize];
+    let count = |len| f64::from(u32::try_from(len).expect("benchmark sample count fits u32"));
+    let mean = frames.iter().sum::<f64>() / count(n);
+    let pct = |p: usize| frames[((n - 1) * p + 50) / 100];
     let over = frames.iter().filter(|ms| **ms > 16.7).count();
     let over33 = frames.iter().filter(|ms| **ms > 33.3).count();
     let gpu_wait = std::mem::take(&mut *GPU_WAIT_MS.lock().unwrap());
-    let gpu_mean = gpu_wait.iter().sum::<f64>() / gpu_wait.len().max(1) as f64;
+    let gpu_mean = gpu_wait.iter().sum::<f64>() / count(gpu_wait.len().max(1));
     println!(
       "{label:<16} n={n} gpu_wait={gpu_mean:5.2}ms mean={mean:6.2}ms p50={:6.2} p95={:6.2} p99={:6.2} max={:7.2} >16.7ms={over} >33ms={over33}",
-      pct(0.5),
-      pct(0.95),
-      pct(0.99),
+      pct(50),
+      pct(95),
+      pct(99),
       frames[n - 1]
     );
   }
@@ -504,6 +523,19 @@ mod scroll_bench {
     println!(
       "  visible: text2d={texts} mesh2d={meshes} sprites={sprites}; loaded tiles: image={image_tiles} gpu={gpu_tiles}"
     );
+  }
+
+  fn settle(app: &mut App) {
+    for _ in 0..3000 {
+      app.update();
+      std::thread::sleep(Duration::from_millis(2));
+      if !app.world().resource::<BevyTileLayer>().has_pending_work() {
+        break;
+      }
+    }
+    for _ in 0..30 {
+      app.update();
+    }
   }
 
   fn run(native: bool) {
@@ -544,7 +576,7 @@ mod scroll_bench {
         capture_sender,
       ))
       .insert_resource(ClearColor(Color::WHITE))
-      .insert_resource(BevyRenderSurface::new(width() as f32, height() as f32))
+      .insert_resource(headless_surface(width(), height()))
       .insert_resource(BevyTileRuntime(runtime.handle().clone()))
       .insert_resource(tile_layer)
       .init_resource::<BenchMotion>()
@@ -576,18 +608,6 @@ mod scroll_bench {
     app.finish();
     app.cleanup();
 
-    let settle = |app: &mut App| {
-      for _ in 0..3000 {
-        app.update();
-        std::thread::sleep(Duration::from_millis(2));
-        if !app.world().resource::<BevyTileLayer>().has_pending_work() {
-          break;
-        }
-      }
-      for _ in 0..30 {
-        app.update();
-      }
-    };
     settle(&mut app);
     report_entities(&mut app);
 
@@ -612,8 +632,8 @@ mod scroll_bench {
 
     settle(&mut app);
     let mut pan_frames = Vec::new();
-    for i in 1..=300 {
-      app.world_mut().resource_mut::<BenchMotion>().pan_x = -6.0 * i as f32;
+    for i in 1_u16..=300 {
+      app.world_mut().resource_mut::<BenchMotion>().pan_x = -6.0 * f32::from(i);
       pan_frames.push(frame(&mut app));
       std::thread::sleep(Duration::from_millis(4));
     }

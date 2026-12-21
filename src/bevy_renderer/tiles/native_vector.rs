@@ -112,6 +112,10 @@ pub(super) fn select_debug_feature(
   })
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
 pub(super) fn draw_native_vector_debug_selection(
   layer: Res<BevyTileLayer>,
   viewport: Res<BevyMapViewport>,
@@ -325,6 +329,456 @@ fn shifted_debug_point(point: PixelCoordinate, wrap_offset: f32) -> PixelCoordin
   }
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
+pub(super) fn update_native_vector_tiles(
+  mut commands: Commands,
+  mut layer: ResMut<BevyTileLayer>,
+  viewport: Res<BevyMapViewport>,
+  surface: Res<BevyRenderSurface>,
+  mut meshes: Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
+) {
+  let layer = &mut *layer;
+  for tile in &layer.plan.retired {
+    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
+      for instance in &entry.instances {
+        hide_native_vector_tile_entities(&instance.entities, &mut meshes);
+      }
+    }
+  }
+  let Some(viewport) = viewport
+    .get()
+    .filter(|_| layer.native_vector_tiles_active())
+  else {
+    return;
+  };
+  let surface = *surface;
+  for tile in &layer.plan.ordered {
+    let entry = layer
+      .loaded_native_vector_tiles
+      .get_mut(tile)
+      .expect("planned vector tile");
+    for instance in &mut entry.instances {
+      update_native_vector_tile_mesh_instance(
+        &mut commands,
+        viewport,
+        surface,
+        instance,
+        &mut meshes,
+      );
+    }
+  }
+}
+
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
+pub(super) fn update_native_vector_tile_labels(
+  mut commands: Commands,
+  mut layer: ResMut<BevyTileLayer>,
+  label_fonts: Res<BevyTileLabelFonts>,
+  viewport: Res<BevyMapViewport>,
+  surface: Res<BevyRenderSurface>,
+  mut markers: NativeVectorLabelMarkerQuery<'_, '_>,
+  mut texts: NativeVectorLabelTextQuery<'_, '_>,
+) {
+  let layer = &mut *layer;
+  for tile in &layer.plan.retired {
+    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
+      for label in &entry.labels {
+        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
+      }
+    }
+  }
+  let Some(viewport) = viewport
+    .get()
+    .filter(|_| layer.native_vector_tiles_active())
+  else {
+    return;
+  };
+  let surface = *surface;
+  let cfg = style_config();
+  let request_zoom = layer.current_request_zoom;
+  let map_zoom = layer.current_ideal_zoom;
+  let mut candidates = Vec::new();
+  for tile in &layer.plan.ordered {
+    let entry = layer
+      .loaded_native_vector_tiles
+      .get_mut(tile)
+      .expect("planned vector tile");
+    for (index, label) in entry.labels.iter_mut().enumerate() {
+      // Tile detail, overzoom and parent fallback can all differ from the live zoom.
+      if !label.layout.fits(
+        map_zoom,
+        viewport.transform.zoom,
+        label.base_font_size,
+        &cfg,
+      ) || !should_show_place_point_label(label.max_point_zoom, map_zoom)
+      {
+        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
+        continue;
+      }
+      if layer
+        .plan
+        .owners
+        .get(&native_vector_request_tile_at(label.coord, request_zoom))
+        != Some(tile)
+      {
+        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
+        continue;
+      }
+      let positions = native_vector_label_screen_positions(label.coord, viewport);
+      if positions.is_empty() {
+        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
+        continue;
+      }
+      candidates.push((
+        label.base_font_size,
+        label.layout.min_zoom,
+        *tile,
+        index,
+        positions,
+      ));
+    }
+  }
+
+  // Resolve conflicts across tile edges. Keep tile order for equally important labels.
+  candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+  let mut frame = LabelFrame {
+    surface,
+    cfg: &cfg,
+    font: &label_fonts.map_label,
+    occupied: RTree::new(),
+  };
+  for (_, _, tile, index, positions) in candidates {
+    let label = &mut layer
+      .loaded_native_vector_tiles
+      .get_mut(&tile)
+      .expect("planned vector tile")
+      .labels[index];
+    update_native_vector_tile_label_instance(
+      &mut commands,
+      positions,
+      &mut frame,
+      label,
+      &mut markers,
+      &mut texts,
+    );
+  }
+}
+
+impl LabelLayout {
+  #[allow(clippy::cast_precision_loss)]
+  fn width(&self, font_size: f32, cfg: &StyleConfig) -> f32 {
+    self.char_count as f32 * cfg.font_sizes.char_width_ratio * font_size
+  }
+
+  fn fits(&self, map_zoom: u8, scale: f32, base_font_size: f32, cfg: &StyleConfig) -> bool {
+    map_zoom >= self.min_zoom
+      && self.path_length.is_none_or(|length| {
+        let font_size = native_vector_label_font_size(base_font_size, cfg);
+        self.width(font_size, cfg) <= length * scale * cfg.font_sizes.max_path_coverage
+      })
+  }
+}
+
+fn reserve_label(
+  occupied: &mut RTree<LabelRect<[f32; 2]>>,
+  position: PixelPosition,
+  width: f32,
+  height: f32,
+  centered: bool,
+  offset: f32,
+  radius: f32,
+) -> bool {
+  let left = if centered {
+    position.x - width * 0.5
+  } else {
+    position.x + offset
+  };
+  let min_x = if centered { left } else { position.x - radius };
+  let half_height = height * 0.6;
+  let bounds = AABB::from_corners(
+    [min_x - 2.0, position.y - half_height - 1.0],
+    [left + width + 2.0, position.y + half_height + 1.0],
+  );
+  if occupied
+    .locate_in_envelope_intersecting(bounds)
+    .next()
+    .is_some()
+  {
+    return false;
+  }
+  occupied.insert(LabelRect::from_aabb(bounds));
+  true
+}
+
+fn native_vector_request_tile_at(coord: PixelCoordinate, zoom: u8) -> Tile {
+  Tile::from(TileCoordinate::from_pixel_position(
+    PixelCoordinate {
+      x: coord.x.rem_euclid(CANVAS_SIZE),
+      y: coord.y,
+    },
+    zoom,
+  ))
+}
+
+fn update_native_vector_tile_mesh_instance(
+  commands: &mut Commands,
+  viewport: MapViewport,
+  surface: BevyRenderSurface,
+  instance: &mut NativeVectorTileMeshInstance,
+  meshes: &mut Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
+) {
+  let wrap_offsets = native_vector_bounds_visible_wrap_offsets(instance.bounds, viewport);
+  for (entity_index, wrap_offset) in wrap_offsets.iter().copied().enumerate() {
+    let transform =
+      native_vector_tile_transform(viewport, surface, instance.origin, wrap_offset, instance.z);
+    if let Some(entity) = instance.entities.get(entity_index).copied() {
+      if let Ok((_, mut mesh_transform, mut visibility)) = meshes.get_mut(entity) {
+        mesh_transform.set_if_neq(transform);
+        visibility.set_if_neq(Visibility::Visible);
+      } else {
+        instance.entities[entity_index] =
+          spawn_native_vector_tile_mesh(commands, instance, transform);
+      }
+    } else {
+      let entity = spawn_native_vector_tile_mesh(commands, instance, transform);
+      instance.entities.push(entity);
+    }
+  }
+
+  hide_native_vector_tile_entities(&instance.entities[wrap_offsets.len()..], meshes);
+}
+
+struct LabelFrame<'a> {
+  surface: BevyRenderSurface,
+  cfg: &'a StyleConfig,
+  font: &'a Handle<Font>,
+  occupied: RTree<LabelRect<[f32; 2]>>,
+}
+
+fn update_native_vector_tile_label_instance(
+  commands: &mut Commands,
+  mut positions: Vec<PixelPosition>,
+  frame: &mut LabelFrame<'_>,
+  label: &mut NativeVectorTileLabelInstance,
+  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
+  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
+) {
+  let cfg = frame.cfg;
+  let font_size = native_vector_label_font_size(label.base_font_size, cfg);
+  let radius = cfg.markers.base_radius.min(cfg.markers.max_radius);
+  let marker_size = Vec2::splat(radius * 2.0);
+  let marker_color = native_vector_color(cfg.marker_dot.to_color());
+  let text_offset_x = if label.show_marker {
+    radius + cfg.markers.text_offset_x
+  } else {
+    0.0
+  };
+  {
+    let width = label.layout.width(font_size, cfg);
+    let (sin, cos) = label.rotation_radians.sin_cos();
+    let bounds_width = width * cos.abs() + font_size * sin.abs();
+    let bounds_height = width * sin.abs() + font_size * cos.abs();
+    positions.retain(|&position| {
+      reserve_label(
+        &mut frame.occupied,
+        position,
+        bounds_width,
+        bounds_height,
+        label.centered,
+        text_offset_x,
+        radius,
+      )
+    });
+  }
+  for (entity_index, screen_pos) in positions.iter().copied().enumerate() {
+    let bevy_pos = screen_to_bevy_2d(screen_pos, frame.surface);
+    let marker_transform =
+      Transform::from_xyz(bevy_pos.x, bevy_pos.y, NATIVE_VECTOR_LABEL_MARKER_Z);
+    let text_transform = Transform::from_xyz(
+      bevy_pos.x + text_offset_x,
+      bevy_pos.y,
+      NATIVE_VECTOR_LABEL_TEXT_Z,
+    )
+    .with_rotation(Quat::from_rotation_z(-label.rotation_radians));
+    let existing = label.entities.get(entity_index).copied();
+    let marker = update_native_vector_tile_label_marker(
+      commands,
+      existing.map(|copy| copy.marker),
+      marker_transform,
+      marker_color,
+      marker_size,
+      label.show_marker,
+      markers,
+    );
+    let text = update_native_vector_tile_label_text(
+      commands,
+      existing.map(|copy| copy.text),
+      text_transform,
+      label,
+      font_size,
+      frame.font,
+      texts,
+    );
+
+    if let Some(copy) = label.entities.get_mut(entity_index) {
+      copy.marker = marker;
+      copy.text = text;
+    } else {
+      label
+        .entities
+        .push(NativeVectorTileLabelCopy { marker, text });
+    }
+  }
+
+  hide_native_vector_tile_label_entities(&label.entities[positions.len()..], markers, texts);
+}
+
+fn update_native_vector_tile_label_marker(
+  commands: &mut Commands,
+  entity: Option<Entity>,
+  transform: Transform,
+  color: Color,
+  size: Vec2,
+  visible: bool,
+  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
+) -> Entity {
+  if let Some(entity) = entity {
+    if let Ok((_, mut marker_transform, mut sprite, mut visibility)) = markers.get_mut(entity) {
+      marker_transform.set_if_neq(transform);
+      if sprite.custom_size != Some(size) || sprite.color != color {
+        sprite.custom_size = Some(size);
+        sprite.color = color;
+      }
+      visibility.set_if_neq(if visible {
+        Visibility::Visible
+      } else {
+        Visibility::Hidden
+      });
+      return entity;
+    }
+    commands.entity(entity).try_despawn();
+  }
+
+  commands
+    .spawn((
+      Sprite::from_color(color, size),
+      transform,
+      if visible {
+        Visibility::Visible
+      } else {
+        Visibility::Hidden
+      },
+      BevyNativeVectorTileLabelMarker,
+    ))
+    .id()
+}
+
+fn update_native_vector_tile_label_text(
+  commands: &mut Commands,
+  entity: Option<Entity>,
+  transform: Transform,
+  label: &NativeVectorTileLabelInstance,
+  font_size: f32,
+  label_font: &Handle<Font>,
+  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
+) -> Entity {
+  let value = label.text.as_str();
+  let color = label.text_color;
+  let anchor = if label.centered {
+    Anchor::CENTER
+  } else {
+    Anchor::CENTER_LEFT
+  };
+
+  if let Some(entity) = entity {
+    if let Ok((
+      _,
+      mut text_transform,
+      mut text,
+      mut font,
+      mut text_color,
+      mut text_anchor,
+      mut visibility,
+    )) = texts.get_mut(entity)
+    {
+      text_transform.set_if_neq(transform);
+      if text.0 != value {
+        value.clone_into(&mut text.0);
+      }
+      let font_source = FontSource::Handle(label_font.clone());
+      if font.font != font_source || font.font_size != FontSize::Px(font_size) {
+        font.font = font_source;
+        font.font_size = FontSize::Px(font_size);
+      }
+      text_color.set_if_neq(TextColor(color));
+      text_anchor.set_if_neq(anchor);
+      visibility.set_if_neq(Visibility::Visible);
+      return entity;
+    }
+    commands.entity(entity).try_despawn();
+  }
+
+  commands
+    .spawn((
+      Text2d::new(value.to_string()),
+      TextFont::from_font_size(font_size).with_font(label_font.clone()),
+      TextColor(color),
+      TextLayout::justify(Justify::Left),
+      anchor,
+      transform,
+      BevyNativeVectorTileLabelText,
+    ))
+    .id()
+}
+
+fn spawn_native_vector_tile_mesh(
+  commands: &mut Commands,
+  instance: &NativeVectorTileMeshInstance,
+  transform: Transform,
+) -> Entity {
+  commands
+    .spawn((
+      Mesh2d(instance.mesh.clone()),
+      MeshMaterial2d(instance.material.clone()),
+      transform,
+      Visibility::Visible,
+      BevyNativeVectorTileMesh,
+    ))
+    .id()
+}
+
+fn hide_native_vector_tile_entities(
+  entities: &[Entity],
+  meshes: &mut Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
+) {
+  for entity in entities {
+    if let Ok((_, _, mut visibility)) = meshes.get_mut(*entity) {
+      visibility.set_if_neq(Visibility::Hidden);
+    }
+  }
+}
+
+fn hide_native_vector_tile_label_entities(
+  entities: &[NativeVectorTileLabelCopy],
+  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
+  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
+) {
+  for copy in entities {
+    if let Ok((_, _, _, mut visibility)) = markers.get_mut(copy.marker) {
+      visibility.set_if_neq(Visibility::Hidden);
+    }
+    if let Ok((_, _, _, _, _, _, mut visibility)) = texts.get_mut(copy.text) {
+      visibility.set_if_neq(Visibility::Hidden);
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -380,11 +834,12 @@ mod tests {
       tile_provider: Vec::new(),
       ..Default::default()
     };
-    let mut layer = BevyTileLayer::new(config, Default::default());
+    let mut layer =
+      BevyTileLayer::new(config, crate::bevy_renderer::repaint::BevyWakeup::default());
     let click = PixelCoordinate::new(5.0, 0.5);
     let viewport = MapViewport {
-      transform: Default::default(),
-      rect: Default::default(),
+      transform: crate::map::coordinates::Transform::default(),
+      rect: crate::map::coordinates::PixelRect::default(),
     };
     let screen = PixelPosition {
       x: click.x + CANVAS_SIZE,
@@ -476,443 +931,6 @@ mod tests {
       ),
       geometry,
       properties: Vec::new(),
-    }
-  }
-}
-
-pub(super) fn update_native_vector_tiles(
-  mut commands: Commands,
-  mut layer: ResMut<BevyTileLayer>,
-  viewport: Res<BevyMapViewport>,
-  surface: Res<BevyRenderSurface>,
-  mut meshes: Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
-) {
-  let layer = &mut *layer;
-  for tile in &layer.plan.retired {
-    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
-      for instance in &entry.instances {
-        hide_native_vector_tile_entities(&instance.entities, &mut meshes);
-      }
-    }
-  }
-  let Some(viewport) = viewport
-    .get()
-    .filter(|_| layer.native_vector_tiles_active())
-  else {
-    return;
-  };
-  let surface = *surface;
-  for tile in &layer.plan.ordered {
-    let entry = layer
-      .loaded_native_vector_tiles
-      .get_mut(tile)
-      .expect("planned vector tile");
-    for instance in &mut entry.instances {
-      update_native_vector_tile_mesh_instance(
-        &mut commands,
-        viewport,
-        surface,
-        instance,
-        &mut meshes,
-      );
-    }
-  }
-}
-
-pub(super) fn update_native_vector_tile_labels(
-  mut commands: Commands,
-  mut layer: ResMut<BevyTileLayer>,
-  label_fonts: Res<BevyTileLabelFonts>,
-  viewport: Res<BevyMapViewport>,
-  surface: Res<BevyRenderSurface>,
-  mut markers: NativeVectorLabelMarkerQuery<'_, '_>,
-  mut texts: NativeVectorLabelTextQuery<'_, '_>,
-) {
-  let layer = &mut *layer;
-  for tile in &layer.plan.retired {
-    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
-      for label in &entry.labels {
-        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
-      }
-    }
-  }
-  let Some(viewport) = viewport
-    .get()
-    .filter(|_| layer.native_vector_tiles_active())
-  else {
-    return;
-  };
-  let surface = *surface;
-  let cfg = style_config();
-  let request_zoom = layer.current_request_zoom;
-  let map_zoom = layer.current_ideal_zoom;
-  let mut candidates = Vec::new();
-  for tile in &layer.plan.ordered {
-    let entry = layer
-      .loaded_native_vector_tiles
-      .get_mut(tile)
-      .expect("planned vector tile");
-    for (index, label) in entry.labels.iter_mut().enumerate() {
-      // Tile detail, overzoom and parent fallback can all differ from the live zoom.
-      if !label.layout.fits(
-        map_zoom,
-        viewport.transform.zoom,
-        label.base_font_size,
-        &cfg,
-      ) || !should_show_place_point_label(label.max_point_zoom, map_zoom)
-      {
-        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
-        continue;
-      }
-      if layer
-        .plan
-        .owners
-        .get(&native_vector_request_tile_at(label.coord, request_zoom))
-        != Some(tile)
-      {
-        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
-        continue;
-      }
-      let positions = native_vector_label_screen_positions(label.coord, viewport);
-      if positions.is_empty() {
-        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
-        continue;
-      }
-      candidates.push((
-        label.base_font_size,
-        label.layout.min_zoom,
-        *tile,
-        index,
-        positions,
-      ));
-    }
-  }
-
-  // Resolve conflicts across tile edges. Keep tile order for equally important labels.
-  candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-  let mut occupied = RTree::new();
-  for (_, _, tile, index, positions) in candidates {
-    let label = &mut layer
-      .loaded_native_vector_tiles
-      .get_mut(&tile)
-      .expect("planned vector tile")
-      .labels[index];
-    update_native_vector_tile_label_instance(
-      &mut commands,
-      positions,
-      &mut occupied,
-      surface,
-      label,
-      &cfg,
-      &label_fonts.map_label,
-      &mut markers,
-      &mut texts,
-    );
-  }
-}
-
-impl LabelLayout {
-  #[allow(clippy::cast_precision_loss)]
-  fn width(&self, font_size: f32, cfg: &StyleConfig) -> f32 {
-    self.char_count as f32 * cfg.font_sizes.char_width_ratio * font_size
-  }
-
-  fn fits(&self, map_zoom: u8, scale: f32, base_font_size: f32, cfg: &StyleConfig) -> bool {
-    map_zoom >= self.min_zoom
-      && self.path_length.is_none_or(|length| {
-        let font_size = native_vector_label_font_size(base_font_size, cfg);
-        self.width(font_size, cfg) <= length * scale * cfg.font_sizes.max_path_coverage
-      })
-  }
-}
-
-fn reserve_label(
-  occupied: &mut RTree<LabelRect<[f32; 2]>>,
-  position: PixelPosition,
-  width: f32,
-  height: f32,
-  centered: bool,
-  offset: f32,
-  radius: f32,
-) -> bool {
-  let left = if centered {
-    position.x - width * 0.5
-  } else {
-    position.x + offset
-  };
-  let min_x = if centered { left } else { position.x - radius };
-  let half_height = height * 0.6;
-  let bounds = AABB::from_corners(
-    [min_x - 2.0, position.y - half_height - 1.0],
-    [left + width + 2.0, position.y + half_height + 1.0],
-  );
-  if occupied
-    .locate_in_envelope_intersecting(bounds)
-    .next()
-    .is_some()
-  {
-    return false;
-  }
-  occupied.insert(LabelRect::from_aabb(bounds));
-  true
-}
-
-fn native_vector_request_tile_at(coord: PixelCoordinate, zoom: u8) -> Tile {
-  Tile::from(TileCoordinate::from_pixel_position(
-    PixelCoordinate {
-      x: coord.x.rem_euclid(CANVAS_SIZE),
-      y: coord.y,
-    },
-    zoom,
-  ))
-}
-
-fn update_native_vector_tile_mesh_instance(
-  commands: &mut Commands,
-  viewport: MapViewport,
-  surface: BevyRenderSurface,
-  instance: &mut NativeVectorTileMeshInstance,
-  meshes: &mut Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
-) {
-  let wrap_offsets = native_vector_bounds_visible_wrap_offsets(instance.bounds, viewport);
-  for (entity_index, wrap_offset) in wrap_offsets.iter().copied().enumerate() {
-    let transform =
-      native_vector_tile_transform(viewport, surface, instance.origin, wrap_offset, instance.z);
-    if let Some(entity) = instance.entities.get(entity_index).copied() {
-      if let Ok((_, mut mesh_transform, mut visibility)) = meshes.get_mut(entity) {
-        mesh_transform.set_if_neq(transform);
-        visibility.set_if_neq(Visibility::Visible);
-      } else {
-        instance.entities[entity_index] =
-          spawn_native_vector_tile_mesh(commands, instance, transform);
-      }
-    } else {
-      let entity = spawn_native_vector_tile_mesh(commands, instance, transform);
-      instance.entities.push(entity);
-    }
-  }
-
-  hide_native_vector_tile_entities(&instance.entities[wrap_offsets.len()..], meshes);
-}
-
-fn update_native_vector_tile_label_instance(
-  commands: &mut Commands,
-  mut positions: Vec<PixelPosition>,
-  occupied: &mut RTree<LabelRect<[f32; 2]>>,
-  surface: BevyRenderSurface,
-  label: &mut NativeVectorTileLabelInstance,
-  cfg: &StyleConfig,
-  label_font: &Handle<Font>,
-  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
-  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
-) {
-  let font_size = native_vector_label_font_size(label.base_font_size, cfg);
-  let radius = cfg.markers.base_radius.min(cfg.markers.max_radius);
-  let marker_size = Vec2::splat(radius * 2.0);
-  let marker_color = native_vector_color(cfg.marker_dot.to_color());
-  let text_offset_x = if label.show_marker {
-    radius + cfg.markers.text_offset_x
-  } else {
-    0.0
-  };
-  {
-    let width = label.layout.width(font_size, cfg);
-    let (sin, cos) = label.rotation_radians.sin_cos();
-    let bounds_width = width * cos.abs() + font_size * sin.abs();
-    let bounds_height = width * sin.abs() + font_size * cos.abs();
-    positions.retain(|&position| {
-      reserve_label(
-        occupied,
-        position,
-        bounds_width,
-        bounds_height,
-        label.centered,
-        text_offset_x,
-        radius,
-      )
-    });
-  }
-  let text_anchor = if label.centered {
-    Anchor::CENTER
-  } else {
-    Anchor::CENTER_LEFT
-  };
-
-  for (entity_index, screen_pos) in positions.iter().copied().enumerate() {
-    let bevy_pos = screen_to_bevy_2d(screen_pos, surface);
-    let marker_transform =
-      Transform::from_xyz(bevy_pos.x, bevy_pos.y, NATIVE_VECTOR_LABEL_MARKER_Z);
-    let text_transform = Transform::from_xyz(
-      bevy_pos.x + text_offset_x,
-      bevy_pos.y,
-      NATIVE_VECTOR_LABEL_TEXT_Z,
-    )
-    .with_rotation(Quat::from_rotation_z(-label.rotation_radians));
-    let existing = label.entities.get(entity_index).copied();
-    let marker = update_native_vector_tile_label_marker(
-      commands,
-      existing.map(|copy| copy.marker),
-      marker_transform,
-      marker_color,
-      marker_size,
-      label.show_marker,
-      markers,
-    );
-    let text = update_native_vector_tile_label_text(
-      commands,
-      existing.map(|copy| copy.text),
-      text_transform,
-      &label.text,
-      font_size,
-      label.text_color,
-      text_anchor,
-      label_font,
-      texts,
-    );
-
-    if let Some(copy) = label.entities.get_mut(entity_index) {
-      copy.marker = marker;
-      copy.text = text;
-    } else {
-      label
-        .entities
-        .push(NativeVectorTileLabelCopy { marker, text });
-    }
-  }
-
-  hide_native_vector_tile_label_entities(&label.entities[positions.len()..], markers, texts);
-}
-
-fn update_native_vector_tile_label_marker(
-  commands: &mut Commands,
-  entity: Option<Entity>,
-  transform: Transform,
-  color: Color,
-  size: Vec2,
-  visible: bool,
-  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
-) -> Entity {
-  if let Some(entity) = entity {
-    if let Ok((_, mut marker_transform, mut sprite, mut visibility)) = markers.get_mut(entity) {
-      marker_transform.set_if_neq(transform);
-      if sprite.custom_size != Some(size) || sprite.color != color {
-        sprite.custom_size = Some(size);
-        sprite.color = color;
-      }
-      visibility.set_if_neq(if visible {
-        Visibility::Visible
-      } else {
-        Visibility::Hidden
-      });
-      return entity;
-    }
-    commands.entity(entity).try_despawn();
-  }
-
-  commands
-    .spawn((
-      Sprite::from_color(color, size),
-      transform,
-      if visible {
-        Visibility::Visible
-      } else {
-        Visibility::Hidden
-      },
-      BevyNativeVectorTileLabelMarker,
-    ))
-    .id()
-}
-
-fn update_native_vector_tile_label_text(
-  commands: &mut Commands,
-  entity: Option<Entity>,
-  transform: Transform,
-  value: &str,
-  font_size: f32,
-  color: Color,
-  anchor: Anchor,
-  label_font: &Handle<Font>,
-  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
-) -> Entity {
-  if let Some(entity) = entity {
-    if let Ok((
-      _,
-      mut text_transform,
-      mut text,
-      mut font,
-      mut text_color,
-      mut text_anchor,
-      mut visibility,
-    )) = texts.get_mut(entity)
-    {
-      text_transform.set_if_neq(transform);
-      if text.0 != value {
-        value.clone_into(&mut text.0);
-      }
-      let font_source = FontSource::Handle(label_font.clone());
-      if font.font != font_source || font.font_size != FontSize::Px(font_size) {
-        font.font = font_source;
-        font.font_size = FontSize::Px(font_size);
-      }
-      text_color.set_if_neq(TextColor(color));
-      text_anchor.set_if_neq(anchor);
-      visibility.set_if_neq(Visibility::Visible);
-      return entity;
-    }
-    commands.entity(entity).try_despawn();
-  }
-
-  commands
-    .spawn((
-      Text2d::new(value.to_string()),
-      TextFont::from_font_size(font_size).with_font(label_font.clone()),
-      TextColor(color),
-      TextLayout::justify(Justify::Left),
-      anchor,
-      transform,
-      BevyNativeVectorTileLabelText,
-    ))
-    .id()
-}
-
-fn spawn_native_vector_tile_mesh(
-  commands: &mut Commands,
-  instance: &NativeVectorTileMeshInstance,
-  transform: Transform,
-) -> Entity {
-  commands
-    .spawn((
-      Mesh2d(instance.mesh.clone()),
-      MeshMaterial2d(instance.material.clone()),
-      transform,
-      Visibility::Visible,
-      BevyNativeVectorTileMesh,
-    ))
-    .id()
-}
-
-fn hide_native_vector_tile_entities(
-  entities: &[Entity],
-  meshes: &mut Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
-) {
-  for entity in entities {
-    if let Ok((_, _, mut visibility)) = meshes.get_mut(*entity) {
-      visibility.set_if_neq(Visibility::Hidden);
-    }
-  }
-}
-
-fn hide_native_vector_tile_label_entities(
-  entities: &[NativeVectorTileLabelCopy],
-  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
-  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
-) {
-  for copy in entities {
-    if let Ok((_, _, _, mut visibility)) = markers.get_mut(copy.marker) {
-      visibility.set_if_neq(Visibility::Hidden);
-    }
-    if let Ok((_, _, _, _, _, _, mut visibility)) = texts.get_mut(copy.text) {
-      visibility.set_if_neq(Visibility::Hidden);
     }
   }
 }

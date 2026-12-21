@@ -37,56 +37,101 @@ struct TileLabel {
   text: String,
 }
 
+type GridTileSpriteQuery<'w, 's> = Query<
+  'w,
+  's,
+  (
+    &'static mut Transform,
+    &'static mut Sprite,
+    &'static mut Visibility,
+  ),
+  (With<BevyGridTileSprite>, Without<BevyTileSprite>),
+>;
+
+type TileLabelBackgroundQuery<'w, 's> = Query<
+  'w,
+  's,
+  (
+    &'static mut Transform,
+    &'static mut Sprite,
+    &'static mut Visibility,
+  ),
+  (
+    With<BevyTileLabelBackground>,
+    Without<BevyTileSprite>,
+    Without<BevyGridTileSprite>,
+    Without<BevyTileLabelText>,
+  ),
+>;
+
+type TileLabelTextQuery<'w, 's> = Query<
+  'w,
+  's,
+  (
+    &'static mut Transform,
+    &'static mut Text2d,
+    &'static mut Visibility,
+  ),
+  (
+    With<BevyTileLabelText>,
+    Without<BevyTileSprite>,
+    Without<BevyGridTileSprite>,
+    Without<BevyTileLabelBackground>,
+  ),
+>;
+
+type OsmAttributionBackgroundQuery<'w, 's> = Query<
+  'w,
+  's,
+  (
+    &'static mut Transform,
+    &'static mut Sprite,
+    &'static mut Visibility,
+  ),
+  (
+    With<BevyOsmAttributionBackground>,
+    Without<BevyTileSprite>,
+    Without<BevyGridTileSprite>,
+    Without<BevyTileLabelBackground>,
+    Without<BevyTileLabelText>,
+    Without<BevyOsmAttributionText>,
+  ),
+>;
+
+type OsmAttributionTextQuery<'w, 's> = Query<
+  'w,
+  's,
+  (
+    &'static mut Transform,
+    &'static mut Text2d,
+    &'static mut Visibility,
+  ),
+  (
+    With<BevyOsmAttributionText>,
+    Without<BevyTileSprite>,
+    Without<BevyGridTileSprite>,
+    Without<BevyTileLabelBackground>,
+    Without<BevyTileLabelText>,
+    Without<BevyOsmAttributionBackground>,
+  ),
+>;
+
+#[expect(
+  clippy::needless_pass_by_value,
+  clippy::too_many_arguments,
+  reason = "Bevy injects system parameters by value"
+)]
 pub(super) fn update_bevy_tiles(
   mut commands: Commands,
   mut layer: ResMut<BevyTileLayer>,
   viewport: Res<BevyMapViewport>,
   surface: Res<BevyRenderSurface>,
   mut sprites: Query<(Entity, &mut Transform, &mut Sprite, &mut Visibility), With<BevyTileSprite>>,
-  mut grid_sprites: Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (With<BevyGridTileSprite>, Without<BevyTileSprite>),
-  >,
-  mut label_backgrounds: Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyTileLabelBackground>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelText>,
-    ),
-  >,
-  mut label_texts: Query<
-    (&mut Transform, &mut Text2d, &mut Visibility),
-    (
-      With<BevyTileLabelText>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-    ),
-  >,
-  mut attribution_backgrounds: Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyOsmAttributionBackground>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-      Without<BevyTileLabelText>,
-      Without<BevyOsmAttributionText>,
-    ),
-  >,
-  mut attribution_texts: Query<
-    (&mut Transform, &mut Text2d, &mut Visibility),
-    (
-      With<BevyOsmAttributionText>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-      Without<BevyTileLabelText>,
-      Without<BevyOsmAttributionBackground>,
-    ),
-  >,
+  mut grid_sprites: GridTileSpriteQuery<'_, '_>,
+  mut label_backgrounds: TileLabelBackgroundQuery<'_, '_>,
+  mut label_texts: TileLabelTextQuery<'_, '_>,
+  mut attribution_backgrounds: OsmAttributionBackgroundQuery<'_, '_>,
+  mut attribution_texts: OsmAttributionTextQuery<'_, '_>,
   mut overlay_gizmos: Gizmos<BevyTileOverlayGizmos>,
 ) {
   let layer = &mut *layer;
@@ -182,6 +227,16 @@ pub(super) fn update_bevy_tiles(
     return;
   }
 
+  update_raster_sprites(&mut commands, layer, viewport, surface, &mut sprites);
+}
+
+fn update_raster_sprites(
+  commands: &mut Commands,
+  layer: &mut BevyTileLayer,
+  viewport: MapViewport,
+  surface: BevyRenderSurface,
+  sprites: &mut Query<(Entity, &mut Transform, &mut Sprite, &mut Visibility), With<BevyTileSprite>>,
+) {
   for tile in &layer.plan.ordered {
     let tile = *tile;
     let tile_rects = coordinate_tile_rects(viewport, tile);
@@ -204,11 +259,11 @@ pub(super) fn update_bevy_tiles(
           *visibility = Visibility::Visible;
         } else {
           entry.entities[visible_entity_count] =
-            spawn_tile_sprite(&mut commands, image, transform, custom_size, tint);
+            spawn_tile_sprite(commands, image, transform, custom_size, tint);
         }
       } else {
         entry.entities.push(spawn_tile_sprite(
-          &mut commands,
+          commands,
           image,
           transform,
           custom_size,
@@ -240,36 +295,15 @@ fn spawn_tile_sprite(
   commands.spawn((sprite, transform, BevyTileSprite)).id()
 }
 
-fn hide_grid_tile_sprites(
-  sprites: &mut Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (With<BevyGridTileSprite>, Without<BevyTileSprite>),
-  >,
-) {
+fn hide_grid_tile_sprites(sprites: &mut GridTileSpriteQuery<'_, '_>) {
   for (_, _, mut visibility) in sprites.iter_mut() {
     *visibility = Visibility::Hidden;
   }
 }
 
 fn hide_tile_labels(
-  backgrounds: &mut Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyTileLabelBackground>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelText>,
-    ),
-  >,
-  texts: &mut Query<
-    (&mut Transform, &mut Text2d, &mut Visibility),
-    (
-      With<BevyTileLabelText>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-    ),
-  >,
+  backgrounds: &mut TileLabelBackgroundQuery<'_, '_>,
+  texts: &mut TileLabelTextQuery<'_, '_>,
 ) {
   for (_, _, mut visibility) in backgrounds.iter_mut() {
     *visibility = Visibility::Hidden;
@@ -280,28 +314,8 @@ fn hide_tile_labels(
 }
 
 fn hide_osm_attribution(
-  backgrounds: &mut Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyOsmAttributionBackground>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-      Without<BevyTileLabelText>,
-      Without<BevyOsmAttributionText>,
-    ),
-  >,
-  texts: &mut Query<
-    (&mut Transform, &mut Text2d, &mut Visibility),
-    (
-      With<BevyOsmAttributionText>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-      Without<BevyTileLabelText>,
-      Without<BevyOsmAttributionBackground>,
-    ),
-  >,
+  backgrounds: &mut OsmAttributionBackgroundQuery<'_, '_>,
+  texts: &mut OsmAttributionTextQuery<'_, '_>,
 ) {
   for (_, _, mut visibility) in backgrounds.iter_mut() {
     *visibility = Visibility::Hidden;
@@ -316,10 +330,7 @@ fn update_grid_tile_sprites(
   viewport: MapViewport,
   surface: BevyRenderSurface,
   visible_tiles: &[Tile],
-  sprites: &mut Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (With<BevyGridTileSprite>, Without<BevyTileSprite>),
-  >,
+  sprites: &mut GridTileSpriteQuery<'_, '_>,
 ) {
   let mut sprite_iter = sprites.iter_mut();
   for tile in visible_tiles {
@@ -353,24 +364,8 @@ fn update_tile_labels(
   viewport: MapViewport,
   surface: BevyRenderSurface,
   visible_tiles: &[Tile],
-  backgrounds: &mut Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyTileLabelBackground>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelText>,
-    ),
-  >,
-  texts: &mut Query<
-    (&mut Transform, &mut Text2d, &mut Visibility),
-    (
-      With<BevyTileLabelText>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-    ),
-  >,
+  backgrounds: &mut TileLabelBackgroundQuery<'_, '_>,
+  texts: &mut TileLabelTextQuery<'_, '_>,
 ) {
   let mut background_iter = backgrounds.iter_mut();
   let mut text_iter = texts.iter_mut();
@@ -425,28 +420,8 @@ fn update_osm_attribution(
   viewport: MapViewport,
   surface: BevyRenderSurface,
   visible: bool,
-  backgrounds: &mut Query<
-    (&mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyOsmAttributionBackground>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-      Without<BevyTileLabelText>,
-      Without<BevyOsmAttributionText>,
-    ),
-  >,
-  texts: &mut Query<
-    (&mut Transform, &mut Text2d, &mut Visibility),
-    (
-      With<BevyOsmAttributionText>,
-      Without<BevyTileSprite>,
-      Without<BevyGridTileSprite>,
-      Without<BevyTileLabelBackground>,
-      Without<BevyTileLabelText>,
-      Without<BevyOsmAttributionBackground>,
-    ),
-  >,
+  backgrounds: &mut OsmAttributionBackgroundQuery<'_, '_>,
+  texts: &mut OsmAttributionTextQuery<'_, '_>,
 ) {
   if !visible {
     hide_osm_attribution(backgrounds, texts);

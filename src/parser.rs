@@ -555,9 +555,7 @@ mod tests {
     let content_parser = ContentAutoParser::new(content.clone());
     let content_events = content_parser.parse();
 
-    assert!(!manual_events.is_empty());
-    assert!(!extension_events.is_empty());
-    assert!(!content_events.is_empty());
+    assert_ne!(manual_events, []);
     assert_eq!(manual_events.len(), extension_events.len());
     assert_eq!(manual_events.len(), content_events.len());
 

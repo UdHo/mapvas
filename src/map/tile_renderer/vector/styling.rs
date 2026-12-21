@@ -1163,9 +1163,8 @@ pub(crate) fn line_label_min_zoom(layer_name: &str, feature_class: &str) -> Opti
     "secondary" => 13,
     "tertiary" => 14,
     "minor" if layer_name == "transportation_name" => 15,
-    "residential" | "unclassified" => 15,
-    "service" | "minor" => 16,
-    "motorway_link" | "trunk_link" | "primary_link" | "secondary_link" | "tertiary_link" => 16,
+    "service" | "minor" | "motorway_link" | "trunk_link" | "primary_link" | "secondary_link"
+    | "tertiary_link" => 16,
     "path" | "footway" | "pedestrian" | "cycleway" => 17,
     _ => 15,
   };
@@ -1355,8 +1354,10 @@ mod tests {
     let color = country_label_color(&StyleConfig::default()).to_color_u8();
     assert_eq!([color.red(), color.green(), color.blue()], [105, 105, 105]);
 
-    let mut dark = StyleConfig::default();
-    dark.background = Rgb::new(20, 20, 20);
+    let dark = StyleConfig {
+      background: Rgb::new(20, 20, 20),
+      ..StyleConfig::default()
+    };
     let color = country_label_color(&dark).to_color_u8();
     assert_eq!([color.red(), color.green(), color.blue()], [170, 170, 170]);
   }

@@ -108,8 +108,8 @@ pub(super) fn collect_finished_tiles(
 fn tile_image_to_bevy(image: TileImage) -> Image {
   Image::new(
     Extent3d {
-      width: image.size[0] as u32,
-      height: image.size[1] as u32,
+      width: u32::try_from(image.size[0]).expect("tile dimension fits a GPU texture"),
+      height: u32::try_from(image.size[1]).expect("tile dimension fits a GPU texture"),
       depth_or_array_layers: 1,
     },
     TextureDimension::D2,

@@ -155,6 +155,6 @@ mod tests {
   fn layer_new_constructor() {
     let layer = Layer::new("test_layer".to_string());
     assert_eq!(layer.id, "test_layer");
-    assert!(layer.geometries.is_empty());
+    assert_eq!(layer.geometries, []);
   }
 }

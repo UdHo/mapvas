@@ -355,7 +355,7 @@ mod tests {
   fn search_empty_layer_returns_no_results() {
     let mut layer = layer_with(vec![]);
     layer.search_geometries("foo");
-    assert!(layer.get_search_results().is_empty());
+    assert_eq!(layer.get_search_results().as_slice(), []);
   }
 
   #[test]
@@ -372,7 +372,7 @@ mod tests {
     // Invalid regex triggers the literal (case-insensitive) fallback path
     let mut layer = layer_with(vec![point_with_label("BERLIN")]);
     layer.search_geometries("[invalid regex");
-    assert!(layer.get_search_results().is_empty());
+    assert_eq!(layer.get_search_results().as_slice(), []);
 
     // Case-insensitive literal match via regex flag
     layer.search_geometries("(?i)berlin");
@@ -396,7 +396,7 @@ mod tests {
     layer.search_geometries("Berlin");
     assert_eq!(layer.get_search_results().len(), 1);
     layer.search_geometries("Tokyo");
-    assert!(layer.get_search_results().is_empty());
+    assert_eq!(layer.get_search_results().as_slice(), []);
   }
 
   #[test]

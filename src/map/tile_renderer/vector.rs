@@ -465,7 +465,9 @@ impl TileRenderer for VectorTileRenderer {
   ) -> Result<TileImage, TileRenderError> {
     let start = std::time::Instant::now();
     let scaled_size = style_config().rendering.tile_size * scale;
-    let label_zoom = tile.zoom.saturating_add(scale.max(1).ilog2() as u8);
+    let label_zoom = tile
+      .zoom
+      .saturating_add(u8::try_from(scale.max(1).ilog2()).expect("u32 logarithm fits u8"));
     log::info!(
       "VectorTileRenderer::render_scaled called for {tile:?}, data size: {} bytes, scale: {scale}x ({}x{})",
       data.len(),

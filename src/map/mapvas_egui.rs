@@ -47,7 +47,7 @@ pub struct Map {
   layer_sender: Sender<MapEvent>,
   command_sender: Sender<ParameterUpdate>,
   repaint: RepaintSignal,
-  map_state: Arc<RwLock<MapState>>,
+  state: Arc<RwLock<MapState>>,
   right_click: Option<PixelCoordinate>,
   right_click_screen_pos: Option<egui::Pos2>,
   right_click_open_requested: bool,
@@ -144,10 +144,8 @@ impl Map {
     let (screenshot_layer, screenshot_target) = match mode {
       MapConstructionMode::Bevy => (None, ScreenshotTarget::Bevy(Vec::new())),
       MapConstructionMode::Egui { .. } => {
-        let ctx = ctx
-          .as_ref()
-          .expect("egui screenshot construction requires an egui context");
-        let screenshot_layer = layer::ScreenshotLayer::new(ctx.clone());
+        let ctx = ctx.expect("egui screenshot construction requires an egui context");
+        let screenshot_layer = layer::ScreenshotLayer::new(ctx);
         let screenshot_layer_sender = screenshot_layer.get_sender();
         (
           Some(screenshot_layer),
@@ -199,7 +197,7 @@ impl Map {
         layer_sender: shape_layer_sender,
         command_sender,
         repaint,
-        map_state,
+        state: map_state,
         right_click: None,
         right_click_screen_pos: None,
         right_click_open_requested: false,
@@ -553,7 +551,7 @@ impl Map {
         MapEvent::Shutdown => {
           self.shutdown_requested = true;
         }
-        _ => (),
+        MapEvent::Layer(_) => (),
       }
     }
     if !events.is_empty() {
@@ -601,7 +599,6 @@ impl Map {
     }
   }
 
-  #[expect(clippy::unused_self)]
   pub fn copy(&self) {
     // TODO
   }
@@ -766,18 +763,8 @@ impl Map {
 
   fn initialize_transform_if_needed(&mut self, rect: PixelRect) {
     if self.transform.is_invalid() {
-      fit_to_screen(&mut self.transform, rect);
-      set_coordinate_to_pixel(
-        PixelCoordinate { x: 500., y: 500. },
-        rect.center(),
-        &mut self.transform,
-      );
-
-      assert!(
-        !self.transform.is_invalid(),
-        "Transform: {:?}",
-        self.transform
-      );
+      // Start with a city-wide view of Berlin until a focus event selects another view.
+      self.focus_on_coordinate(WGS84Coordinate::new(52.52, 13.405), Some(10), rect);
     }
   }
 
@@ -879,7 +866,7 @@ impl Map {
         );
         sub_layers
       });
-    let Ok(mut state) = self.map_state.try_write() else {
+    let Ok(mut state) = self.state.try_write() else {
       return;
     };
     state.clear_generation = self.clear_generation;
@@ -1148,5 +1135,35 @@ impl Map {
   pub fn zoom_fit(&mut self) {
     // TODO: Implement zoom to fit functionality
     // This would require calculating bounding box of all geometries
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::map::coordinates::tile_zoom_for_transform;
+
+  #[tokio::test]
+  async fn initial_view_centers_berlin_once() {
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let (mut map, _, _) = Map::new_bevy(Config::default(), RepaintSignal::channel(sender));
+    let rect = PixelRect::from_min_max(
+      PixelPosition { x: 250.0, y: 30.0 },
+      PixelPosition {
+        x: 1450.0,
+        y: 830.0,
+      },
+    );
+    map.prepare_headless_bevy_frame(rect);
+    let view = map.viewport().unwrap();
+    let center = WGS84Coordinate::from(view.transform.invert().apply(view.center()));
+    assert!((center.lat - 52.52).abs() < 0.001);
+    assert!((center.lon - 13.405).abs() < 0.001);
+    assert_eq!(tile_zoom_for_transform(&view.transform), 10);
+
+    map.focus_on_coordinate(WGS84Coordinate::new(53.55, 10.0), Some(13), rect);
+    let focused = map.transform;
+    map.prepare_headless_bevy_frame(rect);
+    assert_eq!(map.viewport().unwrap().transform, focused);
   }
 }

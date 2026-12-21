@@ -947,10 +947,8 @@ mod tests {
   #[test]
   fn test_kml_timespan_begin_only() {
     let events = parse_kml_file("timespan_begin_only.kml");
-    assert!(!events.is_empty());
-    if let Some(MapEvent::Layer(layer)) = events.first() {
+    if let MapEvent::Layer(layer) = events.first().expect("expected KML event") {
       let leaves = extract_leaf_geometries(&layer.geometries[0]);
-      assert!(!leaves.is_empty());
       if let Geometry::Point(_, metadata) = leaves[0] {
         assert!(metadata.time_data.is_some());
         let td = metadata.time_data.as_ref().unwrap();
@@ -965,10 +963,8 @@ mod tests {
   #[test]
   fn test_kml_timespan_end_only() {
     let events = parse_kml_file("timespan_end_only.kml");
-    assert!(!events.is_empty());
-    if let Some(MapEvent::Layer(layer)) = events.first() {
+    if let MapEvent::Layer(layer) = events.first().expect("expected KML event") {
       let leaves = extract_leaf_geometries(&layer.geometries[0]);
-      assert!(!leaves.is_empty());
       if let Geometry::Point(_, metadata) = leaves[0] {
         assert!(metadata.time_data.is_some());
         let td = metadata.time_data.as_ref().unwrap();
@@ -983,8 +979,7 @@ mod tests {
   #[test]
   fn test_kml_multi_geometry() {
     let events = parse_kml_file("multi_geometry.kml");
-    assert!(!events.is_empty());
-    if let Some(MapEvent::Layer(layer)) = events.first() {
+    if let MapEvent::Layer(layer) = events.first().expect("expected KML event") {
       let leaves = extract_leaf_geometries(&layer.geometries[0]);
       assert_eq!(
         leaves.len(),
@@ -999,10 +994,8 @@ mod tests {
   #[test]
   fn test_kml_polygon_with_description() {
     let events = parse_kml_file("polygon_with_description.kml");
-    assert!(!events.is_empty());
-    if let Some(MapEvent::Layer(layer)) = events.first() {
+    if let MapEvent::Layer(layer) = events.first().expect("expected KML event") {
       let leaves = extract_leaf_geometries(&layer.geometries[0]);
-      assert!(!leaves.is_empty());
       if let Geometry::Polygon(coords, metadata) = leaves[0] {
         assert!(coords.len() >= 4);
         assert!(metadata.label.is_some());

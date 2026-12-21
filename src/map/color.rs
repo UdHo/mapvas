@@ -55,6 +55,11 @@ impl Color {
   }
 
   #[must_use]
+  #[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Round and saturate scaled color channels to bytes"
+  )]
   pub fn gamma_multiply(self, factor: f32) -> Self {
     debug_assert!(
       0.0 <= factor && factor.is_finite(),

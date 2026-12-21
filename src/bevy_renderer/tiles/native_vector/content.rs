@@ -29,7 +29,6 @@ const NATIVE_VECTOR_LINE_JOIN_SEGMENTS: usize = 12;
 struct NativeVectorMeshBatch {
   color_key: [u8; 4],
   color: Color,
-  z_key: i16,
   z: f32,
   positions: Vec<[f32; 3]>,
   indices: Vec<u32>,
@@ -176,110 +175,68 @@ fn append_native_vector_layer(
       debug_features.push(debug_feature);
     }
 
-    match &feature.geometry {
-      geo_types::Geometry::Polygon(polygon) => {
-        let polygon_class = polygon_feature_class(layer_name, feature_class, feature_kind);
-        append_native_vector_polygon(
-          batches,
-          polygon,
-          layer_name,
-          polygon_class,
-          tile_origin,
-          mvt_to_world,
-        );
-      }
-      geo_types::Geometry::MultiPolygon(multi) => {
-        let polygon_class = polygon_feature_class(layer_name, feature_class, feature_kind);
-        for polygon in multi.iter() {
-          append_native_vector_polygon(
-            batches,
-            polygon,
-            layer_name,
-            polygon_class,
-            tile_origin,
-            mvt_to_world,
-          );
-        }
-      }
-      geo_types::Geometry::LineString(line) => {
-        let line_class =
-          line_feature_class(layer_name, feature_class, feature_kind, feature_kind_detail);
-        append_native_vector_line(
-          batches,
-          line,
-          layer_name,
-          line_class,
-          style_zoom,
-          tile_origin,
-          mvt_to_world,
-          style_pixel_to_world,
-        );
-        append_native_vector_line_label(
-          labels,
-          line,
-          layer_name,
-          line_class,
-          feature_name,
-          tile_origin,
-          mvt_to_world,
-        );
-      }
-      geo_types::Geometry::MultiLineString(multi) => {
-        let line_class =
-          line_feature_class(layer_name, feature_class, feature_kind, feature_kind_detail);
-        for line in multi.iter() {
-          append_native_vector_line(
-            batches,
-            line,
-            layer_name,
-            line_class,
-            style_zoom,
-            tile_origin,
-            mvt_to_world,
-            style_pixel_to_world,
-          );
-          append_native_vector_line_label(
-            labels,
-            line,
-            layer_name,
-            line_class,
-            feature_name,
-            tile_origin,
-            mvt_to_world,
-          );
-        }
-      }
-      geo_types::Geometry::Point(point) => {
-        append_native_vector_label(
-          labels,
-          point,
-          layer_name,
-          feature_kind,
-          feature_kind_detail,
-          feature_name,
-          population_rank,
-          is_capital,
-          tile_origin,
-          mvt_to_world,
-        );
-      }
-      geo_types::Geometry::MultiPoint(multi) => {
-        for point in multi.iter() {
-          append_native_vector_label(
-            labels,
-            point,
-            layer_name,
-            feature_kind,
-            feature_kind_detail,
-            feature_name,
-            population_rank,
-            is_capital,
-            tile_origin,
-            mvt_to_world,
-          );
-        }
-      }
-      _ => {}
+    let polygons = match &feature.geometry {
+      geo_types::Geometry::Polygon(item) => std::slice::from_ref(item),
+      geo_types::Geometry::MultiPolygon(multi) => multi.0.as_slice(),
+      _ => &[],
+    };
+    for polygon in polygons {
+      let polygon_class = polygon_feature_class(layer_name, feature_class, feature_kind);
+      append_native_vector_polygon(
+        batches,
+        polygon,
+        layer_name,
+        polygon_class,
+        tile_origin,
+        mvt_to_world,
+      );
+    }
+    let lines = match &feature.geometry {
+      geo_types::Geometry::LineString(item) => std::slice::from_ref(item),
+      geo_types::Geometry::MultiLineString(multi) => multi.0.as_slice(),
+      _ => &[],
+    };
+    for line in lines {
+      let line_class =
+        line_feature_class(layer_name, feature_class, feature_kind, feature_kind_detail);
+      append_native_vector_line(
+        batches,
+        line,
+        layer_name,
+        line_class,
+        style_zoom,
+        tile_origin,
+        mvt_to_world,
+        style_pixel_to_world,
+      );
+      append_native_vector_line_label(
+        labels,
+        line,
+        layer_name,
+        line_class,
+        feature_name,
+        tile_origin,
+        mvt_to_world,
+      );
+    }
+    let points = match &feature.geometry {
+      geo_types::Geometry::Point(item) => std::slice::from_ref(item),
+      geo_types::Geometry::MultiPoint(multi) => multi.0.as_slice(),
+      _ => &[],
+    };
+    for point in points {
+      append_native_vector_label(
+        labels,
+        *point,
+        layer_name,
+        feature_kind,
+        feature_kind_detail,
+        feature_name,
+        population_rank,
+        is_capital,
+        tile_origin,
+        mvt_to_world,
+      );
     }
   }
 }
@@ -337,7 +294,7 @@ fn native_vector_debug_geometry(
   match geometry {
     geo_types::Geometry::Point(point) => {
       let points = vec![native_vector_point_to_world(
-        point,
+        *point,
         tile_origin,
         mvt_to_world,
       )];
@@ -351,7 +308,7 @@ fn native_vector_debug_geometry(
     geo_types::Geometry::MultiPoint(points) => {
       let points = points
         .iter()
-        .map(|point| native_vector_point_to_world(point, tile_origin, mvt_to_world))
+        .map(|point| native_vector_point_to_world(*point, tile_origin, mvt_to_world))
         .collect::<Vec<_>>();
       let bounds = native_vector_points_bounds(points.iter().copied())?;
       Some((
@@ -407,7 +364,7 @@ fn native_vector_debug_geometry(
 }
 
 fn native_vector_point_to_world(
-  point: &geo_types::Point<f32>,
+  point: geo_types::Point<f32>,
   tile_origin: PixelCoordinate,
   mvt_to_world: f32,
 ) -> PixelCoordinate {
@@ -520,9 +477,10 @@ fn feature_value_to_string(value: &mvt_reader::feature::Value) -> String {
     mvt_reader::feature::Value::String(value) => value.clone(),
     mvt_reader::feature::Value::Float(value) => value.to_string(),
     mvt_reader::feature::Value::Double(value) => value.to_string(),
-    mvt_reader::feature::Value::Int(value) => value.to_string(),
+    mvt_reader::feature::Value::Int(value) | mvt_reader::feature::Value::SInt(value) => {
+      value.to_string()
+    }
     mvt_reader::feature::Value::UInt(value) => value.to_string(),
-    mvt_reader::feature::Value::SInt(value) => value.to_string(),
     mvt_reader::feature::Value::Bool(value) => value.to_string(),
     mvt_reader::feature::Value::Null => "null".to_string(),
   }
@@ -556,7 +514,7 @@ fn line_feature_class<'a>(
 #[allow(clippy::too_many_arguments)]
 fn append_native_vector_label(
   labels: &mut Vec<NativeVectorTileLabelSpec>,
-  point: &geo_types::Point<f32>,
+  point: geo_types::Point<f32>,
   layer_name: &str,
   feature_kind: Option<&str>,
   feature_kind_detail: Option<&str>,
@@ -748,7 +706,7 @@ fn append_native_vector_polygon(
     if points.len() < 3 {
       continue;
     }
-    hole_indices.push(vertices.len() as u32);
+    hole_indices.push(u32::try_from(vertices.len()).expect("polygon vertex index fits u32"));
     vertices.extend(points);
   }
 
@@ -761,7 +719,7 @@ fn append_native_vector_polygon(
 
   let z = native_vector_polygon_z(layer_name);
   let batch = native_vector_mesh_batch(batches, color, z);
-  let base_index = batch.positions.len() as u32;
+  let base_index = u32::try_from(batch.positions.len()).expect("mesh vertex index fits u32");
   batch
     .positions
     .extend(vertices.iter().map(|coord| [coord[0], coord[1], 0.0]));
@@ -784,7 +742,7 @@ fn native_vector_ring_points(
   if points
     .first()
     .zip(points.last())
-    .is_some_and(|(first, last)| first[0] == last[0] && first[1] == last[1])
+    .is_some_and(|(first, last)| first.map(f32::to_bits) == last.map(f32::to_bits))
   {
     points.pop();
   }
@@ -877,7 +835,7 @@ fn append_native_vector_line_segment_mesh(
 
   let nx = -dy / len * half_width;
   let ny = dx / len * half_width;
-  let base_index = batch.positions.len() as u32;
+  let base_index = u32::try_from(batch.positions.len()).expect("mesh vertex index fits u32");
   batch.positions.extend([
     [x0 + nx, y0 + ny, 0.0],
     [x1 + nx, y1 + ny, 0.0],
@@ -908,7 +866,7 @@ fn append_native_vector_line_join_mesh(
   }
 
   let [cx, cy] = center;
-  let base_index = batch.positions.len() as u32;
+  let base_index = u32::try_from(batch.positions.len()).expect("mesh vertex index fits u32");
   batch.positions.push([cx, cy, 0.0]);
   for index in 0..NATIVE_VECTOR_LINE_JOIN_SEGMENTS {
     let angle = std::f32::consts::TAU * index as f32 / NATIVE_VECTOR_LINE_JOIN_SEGMENTS as f32;
@@ -935,7 +893,7 @@ fn append_native_vector_rect(
   height: f32,
 ) {
   let batch = native_vector_mesh_batch(batches, color, z);
-  let base_index = batch.positions.len() as u32;
+  let base_index = u32::try_from(batch.positions.len()).expect("mesh vertex index fits u32");
   batch.positions.extend([
     [0.0, 0.0, 0.0],
     [width, 0.0, 0.0],
@@ -960,10 +918,9 @@ fn native_vector_mesh_batch(
   z: f32,
 ) -> &mut NativeVectorMeshBatch {
   let color_key = native_vector_color_key(color);
-  let z_key = native_vector_z_key(z);
   if let Some(index) = batches
     .iter()
-    .position(|batch| batch.color_key == color_key && batch.z_key == z_key)
+    .position(|batch| batch.color_key == color_key && batch.z.to_bits() == z.to_bits())
   {
     return &mut batches[index];
   }
@@ -971,7 +928,6 @@ fn native_vector_mesh_batch(
   batches.push(NativeVectorMeshBatch {
     color_key,
     color: native_vector_color(color),
-    z_key,
     z,
     positions: Vec::new(),
     indices: Vec::new(),
@@ -1043,15 +999,10 @@ fn native_vector_batches_to_mesh_specs(
 
 fn native_vector_polygon_z(layer_name: &str) -> f32 {
   match layer_name {
-    "landcover" | "landuse" | "park" => NATIVE_VECTOR_LAND_Z,
     "water" | "waterway" => NATIVE_VECTOR_WATER_Z,
     "building" | "buildings" => NATIVE_VECTOR_BUILDING_Z,
     _ => NATIVE_VECTOR_LAND_Z,
   }
-}
-
-fn native_vector_z_key(z: f32) -> i16 {
-  (z * 10.0).round() as i16
 }
 
 fn native_vector_color_key(color: tiny_skia::Color) -> [u8; 4] {

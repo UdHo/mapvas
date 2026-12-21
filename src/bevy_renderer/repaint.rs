@@ -52,13 +52,13 @@ pub struct BevyRepaintRequests {
 }
 
 impl BevyRepaintRequests {
+  #[must_use]
   pub fn channel(wakeup: BevyWakeup) -> (RepaintSignal, Self) {
     let (sender, receiver) = mpsc::channel();
-    let signal_wakeup = wakeup.clone();
     (
       RepaintSignal::from_fn(move || {
         let _ = sender.send(());
-        signal_wakeup.wake();
+        wakeup.wake();
       }),
       Self {
         receiver: Mutex::new(receiver),
@@ -67,6 +67,10 @@ impl BevyRepaintRequests {
   }
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
 fn install_bevy_wakeup_proxy(
   wakeup: Res<BevyWakeup>,
   event_loop_proxy: Option<Res<EventLoopProxyWrapper>>,
@@ -77,6 +81,10 @@ fn install_bevy_wakeup_proxy(
   wakeup.set_event_loop_proxy((*event_loop_proxy).clone());
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
 fn issue_bevy_repaints(
   requests: Res<BevyRepaintRequests>,
   mut redraw: MessageWriter<RequestRedraw>,

@@ -219,6 +219,52 @@ impl BevyGeometryLayer {
   }
 }
 
+type GeometryTileSpriteQuery<'w, 's> = Query<
+  'w,
+  's,
+  (
+    Entity,
+    &'static mut Transform,
+    &'static mut Sprite,
+    &'static mut Visibility,
+  ),
+  (
+    With<BevyGeometryTileSprite>,
+    Without<BevyPolygonFill>,
+    Without<BevyHighlightPolygonFill>,
+    Without<BevyPointFill>,
+  ),
+>;
+
+type PolygonFillQuery<'w, 's> = Query<
+  'w,
+  's,
+  (&'static mut Transform, &'static mut Visibility),
+  (
+    With<BevyPolygonFill>,
+    Without<BevyHighlightPolygonFill>,
+    Without<BevyPointFill>,
+    Without<BevyGeometryTileSprite>,
+  ),
+>;
+
+type HighlightPolygonFillQuery<'w, 's> = Query<
+  'w,
+  's,
+  (&'static mut Transform, &'static mut Visibility),
+  (
+    With<BevyHighlightPolygonFill>,
+    Without<BevyPolygonFill>,
+    Without<BevyPointFill>,
+    Without<BevyGeometryTileSprite>,
+  ),
+>;
+
+#[expect(
+  clippy::needless_pass_by_value,
+  clippy::too_many_arguments,
+  reason = "Bevy injects system parameters by value"
+)]
 fn draw_bevy_geometry(
   mut commands: Commands,
   mut layer: ResMut<BevyGeometryLayer>,
@@ -227,33 +273,9 @@ fn draw_bevy_geometry(
   mut images: ResMut<Assets<Image>>,
   mut meshes: ResMut<Assets<Mesh>>,
   mut materials: ResMut<Assets<ColorMaterial>>,
-  mut geometry_tile_sprites: Query<
-    (Entity, &mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyGeometryTileSprite>,
-      Without<BevyPolygonFill>,
-      Without<BevyHighlightPolygonFill>,
-      Without<BevyPointFill>,
-    ),
-  >,
-  mut fills: Query<
-    (&mut Transform, &mut Visibility),
-    (
-      With<BevyPolygonFill>,
-      Without<BevyHighlightPolygonFill>,
-      Without<BevyPointFill>,
-      Without<BevyGeometryTileSprite>,
-    ),
-  >,
-  mut highlight_fills: Query<
-    (&mut Transform, &mut Visibility),
-    (
-      With<BevyHighlightPolygonFill>,
-      Without<BevyPolygonFill>,
-      Without<BevyPointFill>,
-      Without<BevyGeometryTileSprite>,
-    ),
-  >,
+  mut geometry_tile_sprites: GeometryTileSpriteQuery<'_, '_>,
+  mut fills: PolygonFillQuery<'_, '_>,
+  mut highlight_fills: HighlightPolygonFillQuery<'_, '_>,
   mut highlight_gizmos: Gizmos<BevyHighlightGizmos>,
 ) {
   let draw_stats = GeometryStats::default();
@@ -298,18 +320,7 @@ fn draw_bevy_geometry(
   layer.draw_stats = draw_stats;
 }
 
-fn set_fill_visibility(
-  fills: &mut Query<
-    (&mut Transform, &mut Visibility),
-    (
-      With<BevyPolygonFill>,
-      Without<BevyHighlightPolygonFill>,
-      Without<BevyPointFill>,
-      Without<BevyGeometryTileSprite>,
-    ),
-  >,
-  visible: bool,
-) {
+fn set_fill_visibility(fills: &mut PolygonFillQuery<'_, '_>, visible: bool) {
   for (_, mut visibility) in fills.iter_mut() {
     *visibility = if visible {
       Visibility::Visible
@@ -319,18 +330,7 @@ fn set_fill_visibility(
   }
 }
 
-fn set_highlight_fill_visibility(
-  fills: &mut Query<
-    (&mut Transform, &mut Visibility),
-    (
-      With<BevyHighlightPolygonFill>,
-      Without<BevyPolygonFill>,
-      Without<BevyPointFill>,
-      Without<BevyGeometryTileSprite>,
-    ),
-  >,
-  visible: bool,
-) {
+fn set_highlight_fill_visibility(fills: &mut HighlightPolygonFillQuery<'_, '_>, visible: bool) {
   for (_, mut visibility) in fills.iter_mut() {
     *visibility = if visible {
       Visibility::Visible
@@ -340,17 +340,7 @@ fn set_highlight_fill_visibility(
   }
 }
 
-fn hide_geometry_tile_sprites(
-  sprites: &mut Query<
-    (Entity, &mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyGeometryTileSprite>,
-      Without<BevyPolygonFill>,
-      Without<BevyHighlightPolygonFill>,
-      Without<BevyPointFill>,
-    ),
-  >,
-) {
+fn hide_geometry_tile_sprites(sprites: &mut GeometryTileSpriteQuery<'_, '_>) {
   for (_, _, _, mut visibility) in sprites.iter_mut() {
     *visibility = Visibility::Hidden;
   }
@@ -390,28 +380,20 @@ fn update_geometry_tiles(
   surface: BevyRenderSurface,
   images: &mut Assets<Image>,
   layer: &mut BevyGeometryLayer,
-  sprites: &mut Query<
-    (Entity, &mut Transform, &mut Sprite, &mut Visibility),
-    (
-      With<BevyGeometryTileSprite>,
-      Without<BevyPolygonFill>,
-      Without<BevyHighlightPolygonFill>,
-      Without<BevyPointFill>,
-    ),
-  >,
+  sprites: &mut GeometryTileSpriteQuery<'_, '_>,
 ) {
   let visible_tiles = visible_geometry_tiles(viewport);
   for tile in &visible_tiles {
-    if !layer.geometry_tile_entries.contains_key(tile) {
-      if let Some(image) = rasterize_geometry_tile(layer, *tile) {
-        layer.geometry_tile_entries.insert(
-          *tile,
-          GeometryTileEntry {
-            image: images.add(image),
-            entities: Vec::new(),
-          },
-        );
-      }
+    if !layer.geometry_tile_entries.contains_key(tile)
+      && let Some(image) = rasterize_geometry_tile(layer, *tile)
+    {
+      layer.geometry_tile_entries.insert(
+        *tile,
+        GeometryTileEntry {
+          image: images.add(image),
+          entities: Vec::new(),
+        },
+      );
     }
   }
 
@@ -525,7 +507,7 @@ fn geometry_tile_raster_transform(tile: Tile) -> crate::map::coordinates::Transf
 
 fn pixmap_to_bevy_image(pixmap: &tiny_skia::Pixmap) -> Image {
   let mut straight = Vec::with_capacity(pixmap.data().len());
-  for pixel in pixmap.data().chunks_exact(4) {
+  for pixel in pixmap.data().as_chunks::<4>().0 {
     let alpha = pixel[3];
     if alpha == 0 {
       straight.extend_from_slice(&[0, 0, 0, 0]);
@@ -636,15 +618,7 @@ fn update_highlight_polygon_fills(
   viewport: MapViewport,
   surface: BevyRenderSurface,
   fill_instances: &mut [PolygonFillInstance],
-  fills: &mut Query<
-    (&mut Transform, &mut Visibility),
-    (
-      With<BevyHighlightPolygonFill>,
-      Without<BevyPolygonFill>,
-      Without<BevyPointFill>,
-      Without<BevyGeometryTileSprite>,
-    ),
-  >,
+  fills: &mut HighlightPolygonFillQuery<'_, '_>,
 ) {
   for instance in fill_instances {
     let wrap_offsets = bounds_visible_wrap_offsets(instance.bounds, viewport);
@@ -737,7 +711,11 @@ fn coordinate_screen_positions(
     .collect()
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_sign_loss,
+  clippy::cast_precision_loss
+)]
 fn visible_wrap_offsets(world_min_x: f32, world_max_x: f32, viewport: MapViewport) -> Vec<f32> {
   let (viewport_min_x, viewport_max_x, _, _) = viewport_world_bounds(viewport);
   let min_copy = ((viewport_min_x - world_max_x) / CANVAS_SIZE - 1e-6).ceil() as i32;
@@ -872,7 +850,7 @@ fn polygon_vertices(coords: &[PixelCoordinate]) -> Vec<PixelCoordinate> {
   if vertices
     .first()
     .zip(vertices.last())
-    .is_some_and(|(first, last)| first.x == last.x && first.y == last.y)
+    .is_some_and(|(first, last)| first == last)
   {
     vertices.pop();
   }

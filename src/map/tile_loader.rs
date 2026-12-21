@@ -598,7 +598,7 @@ impl TileLoader for CachedTileLoader {
     tile_source: TileSource,
     priority: TilePriority,
   ) -> Result<TileData, TileLoaderError> {
-    trace!("Loading tile from file {:?}", &tile);
+    trace!("Loading tile from file {tile:?}");
     if let Ok(data) = self.get_from_cache(tile, tile_source).await {
       debug!("cache_hit: {tile:?}");
       Ok(data)

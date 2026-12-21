@@ -8,7 +8,11 @@ use bevy::prelude::*;
 use super::super::surface::BevyRenderSurface;
 use super::NativeVectorTileBounds;
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_sign_loss,
+  clippy::cast_precision_loss
+)]
 pub(super) fn native_vector_bounds_visible_wrap_offsets(
   bounds: NativeVectorTileBounds,
   viewport: MapViewport,
@@ -55,7 +59,11 @@ pub(super) fn native_vector_tile_transform(
   ))
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_sign_loss,
+  clippy::cast_precision_loss
+)]
 pub(super) fn native_vector_label_screen_positions(
   coord: PixelCoordinate,
   viewport: MapViewport,
@@ -96,7 +104,11 @@ pub(super) fn native_vector_label_font_size(base_font_size: f32, cfg: &StyleConf
   base_font_size.max(10.0).min(cfg.font_sizes.max_font_size)
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+  clippy::cast_possible_truncation,
+  clippy::cast_sign_loss,
+  clippy::cast_precision_loss
+)]
 pub(super) fn coordinate_tile_rects(viewport: MapViewport, tile: Tile) -> Vec<PixelRect> {
   let (nw, se) = tile.position();
   let inv = viewport.transform.invert();

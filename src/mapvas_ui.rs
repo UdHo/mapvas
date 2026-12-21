@@ -171,13 +171,14 @@ impl MapApp {
   ) -> Self {
     let settings_dialog =
       std::rc::Rc::new(std::cell::RefCell::new(SettingsDialog::new(config.clone())));
-    let sidebar = Sidebar::new(remote, map_content, config.clone(), settings_dialog.clone());
+    let last_heading_style = config.heading_style;
+    let sidebar = Sidebar::new(remote, map_content, config, settings_dialog.clone());
     Self {
       map,
       sidebar,
       settings_dialog,
       previous_had_highlighted: false,
-      last_heading_style: config.heading_style,
+      last_heading_style,
       last_output_config: None,
       command_line: CommandLine::new(),
       runtime_monitor,
@@ -479,7 +480,7 @@ impl MapApp {
 
           self.sidebar.ui(
             ui,
-            self.fps_counter.stats(),
+            &self.fps_counter.stats(),
             self.runtime_monitor.as_ref(),
             map_layer_controls,
           );
@@ -964,7 +965,7 @@ impl Sidebar {
   /// Display performance monitoring
   fn show_performance_monitoring(
     ui: &mut egui::Ui,
-    fps_stats: FpsStats,
+    fps_stats: &FpsStats,
     runtime_monitor: Option<&RuntimeMonitor>,
   ) {
     ui.horizontal(|ui| {
@@ -1226,7 +1227,7 @@ impl Sidebar {
   fn ui(
     &mut self,
     ui: &mut egui::Ui,
-    fps_stats: FpsStats,
+    fps_stats: &FpsStats,
     runtime_monitor: Option<&RuntimeMonitor>,
     map_layer_controls: &mut dyn FnMut(&mut egui::Ui),
   ) {

@@ -44,6 +44,10 @@ impl TilePlan {
   }
 }
 
+#[expect(
+  clippy::needless_pass_by_value,
+  reason = "Bevy injects system parameters by value"
+)]
 pub(super) fn prepare_tiles(
   mut commands: Commands,
   mut layer: ResMut<BevyTileLayer>,
@@ -82,9 +86,9 @@ pub(super) fn prepare_tiles(
     let extra = plan.preload.iter().copied().filter(|_| preload);
     for (tile, priority) in current.chain(extra) {
       if native {
-        layer.request_native_vector_tile(tile, priority, runtime.0.clone());
+        layer.request_native_vector_tile(tile, priority, &runtime.0);
       } else {
-        layer.request_tile(tile, priority, runtime.0.clone());
+        layer.request_tile(tile, priority, &runtime.0);
       }
     }
   }
@@ -124,11 +128,12 @@ mod tests {
     config
       .tile_provider
       .retain(|provider| provider.tile_type == TileType::Vector);
-    let mut layer = BevyTileLayer::new(config, Default::default());
+    let mut layer =
+      BevyTileLayer::new(config, crate::bevy_renderer::repaint::BevyWakeup::default());
     layer.tile_source = TileSource::Cache;
     layer.set_preload_enabled(false);
     let view = MapViewport {
-      transform: Default::default(),
+      transform: crate::map::coordinates::Transform::default(),
       rect: PixelRect::from_min_max(PixelPosition::default(), PixelPosition { x: 64.0, y: 64.0 }),
     };
     let tile = layer.visible_tiles(view)[0];
@@ -221,13 +226,13 @@ mod tests {
     assert_eq!(plan.ordered.len(), 2);
     assert_eq!(plan.owners[&first[1]], a);
     assert_eq!(plan.owners[&second[1]], b);
-    assert!(plan.retired.is_empty());
+    assert_eq!(plan.retired, []);
 
     plan.resolve(|tile| tile.zoom == 2 || *tile == first[0]);
     assert_eq!(plan.ordered[0], first[0]);
     assert_eq!(plan.owners[&first[0]], first[0]);
     assert_eq!(plan.owners[&first[1]], a);
-    assert!(plan.retired.is_empty());
+    assert_eq!(plan.retired, []);
 
     plan.resolve(|_| true);
     assert_eq!(plan.retired.len(), 2);
@@ -237,6 +242,6 @@ mod tests {
     assert_eq!(plan.retired.len(), 4);
     assert!(plan.ordered.is_empty() && plan.owners.is_empty());
     plan.resolve(|_| true);
-    assert!(plan.retired.is_empty());
+    assert_eq!(plan.retired, []);
   }
 }

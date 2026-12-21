@@ -110,8 +110,8 @@ impl PixelRect {
   #[must_use]
   pub fn center(&self) -> PixelPosition {
     PixelPosition {
-      x: (self.min.x + self.max.x) * 0.5,
-      y: (self.min.y + self.max.y) * 0.5,
+      x: f32::midpoint(self.min.x, self.max.x),
+      y: f32::midpoint(self.min.y, self.max.y),
     }
   }
 

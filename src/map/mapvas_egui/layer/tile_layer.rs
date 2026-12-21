@@ -88,7 +88,7 @@ fn split_image_into_tiles(image: &TileImage, grid_size: usize) -> Vec<TileImage>
   tiles
 }
 
-fn tile_image_to_color_image(image: TileImage) -> egui::ColorImage {
+fn tile_image_to_color_image(image: &TileImage) -> egui::ColorImage {
   egui::ColorImage::from_rgba_unmultiplied(image.size, &image.rgba)
 }
 
@@ -698,7 +698,7 @@ impl TileLayer {
     for (tile, tile_image) in self.receiver.try_iter() {
       let handle = ui.ctx().load_texture(
         format!("{}-{}-{}", tile.zoom, tile.x, tile.y),
-        tile_image_to_color_image(tile_image),
+        tile_image_to_color_image(&tile_image),
         egui::TextureOptions::default(),
       );
       self.loaded_tiles.insert(tile, handle);

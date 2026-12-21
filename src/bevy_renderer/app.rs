@@ -99,7 +99,7 @@ impl MapvasBevyState {
     init_style_config(config.vector_style_file.as_deref());
 
     let (map, remote, data_holder) = Map::new_bevy(config.clone(), self.repaint_signal.clone());
-    spawn_remote_runner_on_handle(self.runtime.handle().clone(), remote.clone());
+    spawn_remote_runner_on_handle(self.runtime.handle(), remote.clone());
 
     let app = MapApp::new_bevy(
       map,
@@ -185,6 +185,10 @@ fn apply_map_app_output(
   }
 }
 
+#[expect(
+  clippy::too_many_arguments,
+  reason = "Bevy injects system parameters by value"
+)]
 fn mapvas_ui_system(
   mut contexts: EguiContexts,
   mut state: NonSendMut<MapvasBevyState>,

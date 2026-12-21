@@ -158,7 +158,6 @@ pub fn tiles_in_box(nw: TileCoordinate, se: TileCoordinate) -> impl Iterator<Ite
   let se_tile = Tile::from(se);
   let num_tiles = 2u32.pow(nw_tile.zoom.into());
   let max_tile = num_tiles - 1;
-  let num_tiles_i32 = num_tiles as i32;
 
   // Normalize legacy wrapped boxes (`se.x < nw.x`) and unwrapped viewport boxes
   // (`se.x >= num_tiles`) into one monotonic x range before applying modulo.
@@ -174,7 +173,7 @@ pub fn tiles_in_box(nw: TileCoordinate, se: TileCoordinate) -> impl Iterator<Ite
     let x_start = nw.x.floor() as i32;
     let x_end = se_x.floor() as i32;
     (x_start..=x_end)
-      .map(|x| x.rem_euclid(num_tiles_i32) as u32)
+      .map(|x| i64::from(x).rem_euclid(i64::from(num_tiles)) as u32)
       .collect()
   };
   x_tiles.sort_unstable();
@@ -517,7 +516,7 @@ mod tests {
     let preload = generate_preload_tiles(&visible_tiles);
 
     // Should have surrounding tiles, parent, and children
-    assert!(!preload.is_empty());
+    assert_ne!(preload, []);
 
     // Check that we have different priorities
     let priorities: std::collections::HashSet<_> = preload.iter().map(|(_, p)| *p).collect();

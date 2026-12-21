@@ -14,8 +14,13 @@ pub type Transform = TTransform<PixelCoordinate, PixelPosition>;
 
 #[must_use]
 pub fn tile_zoom_for_transform(transform: &Transform) -> u8 {
-  let zoom = transform.zoom.max(1.0).log2().floor() as i32 + 2;
-  zoom.clamp(0, i32::from(u8::MAX)) as u8
+  #[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Positive logarithm rounded down to the containing zoom level"
+  )]
+  let zoom = transform.zoom.max(1.0).log2() as u8;
+  zoom.saturating_add(2)
 }
 
 #[must_use]

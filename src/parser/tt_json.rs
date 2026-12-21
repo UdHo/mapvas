@@ -183,7 +183,7 @@ mod tests {
   fn parse_line_returns_none_accumulates_data() {
     let mut parser = TTJsonParser::new();
     assert!(parser.parse_line("{").is_none());
-    assert!(!parser.data.is_empty());
+    assert_ne!(parser.data, "");
   }
 
   #[test]
