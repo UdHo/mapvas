@@ -519,7 +519,7 @@ impl BevyTileLayer {
       let tiles_in_flight = self.in_flight_tiles.len();
       let tiles_loaded = self.loaded_tiles.len();
       let native_tiles_loaded = self.loaded_native_vector_tiles.len();
-      let tiles_rendering = tiles_in_flight.saturating_sub(tiles_downloading);
+      let tiles_rendering = tiles_in_flight.saturating_sub(tiles_downloading + tiles_queued);
 
       ui.horizontal(|ui| {
         ui.label("Tiles loaded:");

@@ -3,15 +3,14 @@ use crate::map::coordinates::{Tile, TilePriority};
 use log::{debug, error, trace, warn};
 use regex::Regex;
 use reqwest;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 // Compile regex once at first use
 static API_KEY_REGEX: LazyLock<Regex> =
@@ -51,31 +50,6 @@ impl Display for TileSource {
       TileSource::Download => write!(f, "download"),
       TileSource::Cache => write!(f, "cache"),
     }
-  }
-}
-
-/// A prioritized tile request.
-#[derive(Debug, PartialEq, Eq, Clone)]
-struct PrioritizedTileRequest {
-  tile: Tile,
-  priority: TilePriority,
-  timestamp: Instant,
-}
-
-impl PartialOrd for PrioritizedTileRequest {
-  fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Ord for PrioritizedTileRequest {
-  fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-    // First by priority (lower number = higher priority)
-    self
-      .priority
-      .cmp(&other.priority)
-      // Then by timestamp (older requests first)
-      .then_with(|| self.timestamp.cmp(&other.timestamp))
   }
 }
 
@@ -153,200 +127,113 @@ impl TileLoader for TileCache {
 }
 
 #[derive(Debug)]
-struct DownloadManager<T: Hash + Eq + Clone> {
-  tiles_in_download: Arc<Mutex<HashSet<T>>>,
-  last_failed_attempt: Arc<Mutex<HashMap<T, Instant>>>,
-  priority_queue: Arc<Mutex<BinaryHeap<Reverse<PrioritizedTileRequest>>>>,
+struct PendingDownload {
+  tile: Tile,
+  priority: TilePriority,
+  ready: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Debug, Default)]
+struct DownloadState {
+  active: HashSet<Tile>,
+  pending: Vec<PendingDownload>,
+  failures: HashMap<Tile, Instant>,
+}
+
+#[derive(Debug)]
+struct DownloadManager {
+  state: Mutex<DownloadState>,
   max_concurrent: usize,
 }
 
-impl<T> Default for DownloadManager<T>
-where
-  T: Hash + Eq + Clone,
-{
-  fn default() -> Self {
-    Self::new(DEFAULT_MAX_CONCURRENT_DOWNLOADS)
-  }
-}
-
-impl<T> DownloadManager<T>
-where
-  T: Hash + Eq + Clone,
-{
+impl DownloadManager {
   fn new(max_concurrent: usize) -> Self {
     Self {
-      tiles_in_download: Arc::new(Mutex::new(HashSet::new())),
-      last_failed_attempt: Arc::new(Mutex::new(HashMap::new())),
-      priority_queue: Arc::new(Mutex::new(BinaryHeap::new())),
+      state: Mutex::default(),
       max_concurrent,
     }
   }
-}
 
-impl DownloadManager<Tile> {
-  fn download_with_priority(
-    dm: &Arc<Self>,
-    tile: Tile,
-    priority: TilePriority,
-  ) -> Option<DownloadToken<Tile>> {
-    let mut tiles_lock = dm
-      .tiles_in_download
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut queue_lock = dm
-      .priority_queue
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    // Check if already downloading
-    if tiles_lock.contains(&tile) {
-      return None;
-    }
-
-    // For current priority tiles, skip queue if under limit
-    if priority == TilePriority::Current && tiles_lock.len() < dm.max_concurrent {
-      tiles_lock.insert(tile);
-      drop(tiles_lock);
-      drop(queue_lock);
-
-      if let Some(ts) = dm
-        .last_failed_attempt
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&tile)
-      {
-        let now = Instant::now();
-        if now.duration_since(*ts).as_secs() < 5 {
-          dm.tiles_in_download
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&tile);
-          return None;
-        }
-      }
-
-      return Some(DownloadToken::new(tile, dm.clone()));
-    }
-
-    // Add to priority queue if at capacity or lower priority
-    let request = PrioritizedTileRequest {
-      tile,
-      priority,
-      timestamp: Instant::now(),
-    };
-
-    queue_lock.push(Reverse(request));
-    drop(queue_lock);
-    drop(tiles_lock);
-
-    None
-  }
-
-  fn try_next_from_queue(dm: &Arc<Self>) -> Option<DownloadToken<Tile>> {
-    loop {
-      let mut tiles_lock = dm
-        .tiles_in_download
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-      let mut queue_lock = dm
-        .priority_queue
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-      if tiles_lock.len() >= dm.max_concurrent {
-        return None;
-      }
-
-      if let Some(Reverse(request)) = queue_lock.pop() {
-        if !tiles_lock.contains(&request.tile) {
-          tiles_lock.insert(request.tile);
-          drop(tiles_lock);
-          drop(queue_lock);
-
-          if let Some(ts) = dm
-            .last_failed_attempt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&request.tile)
-          {
-            let now = Instant::now();
-            if now.duration_since(*ts).as_secs() < 5 {
-              dm.tiles_in_download
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&request.tile);
-              continue;
-            }
-          }
-
-          return Some(DownloadToken::new(request.tile, dm.clone()));
-        }
-        // Continue with next item in queue
-      } else {
-        return None; // Queue is empty
-      }
-    }
-  }
-}
-
-#[allow(dead_code)]
-impl<T: Hash + Eq + Clone> DownloadManager<T> {
-  fn download(dm: &Arc<Self>, tile: T) -> Option<DownloadToken<T>> {
-    let mut lock = dm
-      .tiles_in_download
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    if lock.contains(&tile) || lock.len() >= dm.max_concurrent {
-      return None;
-    }
-    lock.insert(tile.clone());
-    drop(lock);
-
-    if let Some(ts) = dm
-      .last_failed_attempt
+  fn state(&self) -> std::sync::MutexGuard<'_, DownloadState> {
+    self
+      .state
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner)
-      .get(&tile)
-    {
-      let now = Instant::now();
-      if now.duration_since(*ts).as_secs() < 5 {
+  }
+
+  async fn acquire(&self, tile: Tile, priority: TilePriority) -> Option<DownloadToken<'_>> {
+    let wait = {
+      let mut state = self.state();
+      state
+        .failures
+        .retain(|_, time| time.elapsed() < Duration::from_secs(5));
+      if state.active.contains(&tile) || state.failures.contains_key(&tile) {
         return None;
       }
-    }
+      if let Some(request) = state
+        .pending
+        .iter_mut()
+        .find(|request| request.tile == tile)
+      {
+        request.priority = request.priority.min(priority);
+        return None;
+      }
+      if state.active.len() < self.max_concurrent {
+        state.active.insert(tile);
+        None
+      } else {
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        state.pending.push(PendingDownload {
+          tile,
+          priority,
+          ready,
+        });
+        Some(wait)
+      }
+    };
 
-    Some(DownloadToken::new(tile, dm.clone()))
-  }
-}
-
-struct DownloadToken<T: Hash + Eq + Clone> {
-  tile: T,
-  download_manager: Arc<DownloadManager<T>>,
-}
-
-impl<T: Hash + Eq + Clone> DownloadToken<T> {
-  fn new(tile: T, download_manager: Arc<DownloadManager<T>>) -> Self {
-    Self {
+    // Own the queue entry before awaiting so cancellation also releases a reserved slot.
+    let token = DownloadToken {
+      manager: self,
       tile,
-      download_manager,
+      failed: false,
+    };
+    if let Some(wait) = wait {
+      wait.await.ok()?;
     }
+    Some(token)
   }
 }
 
-impl<T: Hash + Eq + Clone> Drop for DownloadToken<T> {
+struct DownloadToken<'a> {
+  manager: &'a DownloadManager,
+  tile: Tile,
+  failed: bool,
+}
+
+impl Drop for DownloadToken<'_> {
   fn drop(&mut self) {
-    let mut tiles_in_download = self
-      .download_manager
-      .tiles_in_download
-      .lock()
-      .expect("lock");
-    tiles_in_download.remove(&self.tile);
-    self
-      .download_manager
-      .last_failed_attempt
-      .lock()
-      .unwrap()
-      .insert(self.tile.clone(), Instant::now());
+    let mut state = self.manager.state();
+    if !state.active.remove(&self.tile) {
+      state.pending.retain(|request| request.tile != self.tile);
+      return;
+    }
+    if self.failed {
+      state.failures.insert(self.tile, Instant::now());
+    }
+
+    // Reserve the slot for the oldest waiter at the highest priority.
+    if let Some((index, _)) = state
+      .pending
+      .iter()
+      .enumerate()
+      .min_by_key(|(_, request)| request.priority)
+    {
+      let next = state.pending.remove(index);
+      state.active.insert(next.tile);
+      drop(state);
+      let _ = next.ready.send(());
+    }
   }
 }
 
@@ -391,7 +278,7 @@ fn format_reqwest_error(error: &reqwest::Error) -> String {
 struct TileDownloader {
   name: String,
   url_template: String,
-  download_manager: Arc<DownloadManager<Tile>>,
+  download_manager: DownloadManager,
   client: reqwest::Client,
 }
 
@@ -412,7 +299,7 @@ impl TileDownloader {
     Self {
       name,
       url_template: url.to_string(),
-      download_manager: Arc::new(DownloadManager::new(max_concurrent_downloads_for_url(url))),
+      download_manager: DownloadManager::new(max_concurrent_downloads_for_url(url)),
       client: Self::build_client(),
     }
   }
@@ -423,9 +310,7 @@ impl TileDownloader {
     ));
     Self {
       name: "OSM".to_string(),
-      download_manager: Arc::new(DownloadManager::new(max_concurrent_downloads_for_url(
-        &url_template,
-      ))),
+      download_manager: DownloadManager::new(max_concurrent_downloads_for_url(&url_template)),
       url_template,
       client: Self::build_client(),
     }
@@ -469,14 +354,17 @@ impl TileLoader for TileDownloader {
       return Err(TileLoaderError::TileNotAvailable { tile: *tile });
     }
 
-    let download_token =
-      DownloadManager::download_with_priority(&self.download_manager, *tile, priority)
-        .or_else(|| DownloadManager::try_next_from_queue(&self.download_manager));
-
-    if download_token.is_none() {
+    let Some(mut token) = self.download_manager.acquire(*tile, priority).await else {
       return Err(TileLoaderError::TileDownloadInProgress { tile: *tile });
-    }
+    };
+    let result = self.fetch_tile(tile).await;
+    token.failed = result.is_err();
+    result
+  }
+}
 
+impl TileDownloader {
+  async fn fetch_tile(&self, tile: &Tile) -> Result<TileData, TileLoaderError> {
     let url = self.get_path_for_tile(tile);
     let response = {
       let mut attempt = 1;
@@ -526,12 +414,6 @@ impl TileLoader for TileDownloader {
         Ok(data.to_vec())
       }
     } else {
-      self
-        .download_manager
-        .last_failed_attempt
-        .lock()
-        .unwrap()
-        .insert(*tile, Instant::now());
       error!(
         "Error when downloading tile {tile:?} from {url} with provider {}: HTTP {}",
         self.name,
@@ -581,24 +463,12 @@ impl CachedTileLoader {
 
   #[must_use]
   pub fn tiles_downloading(&self) -> usize {
-    self
-      .loader
-      .download_manager
-      .tiles_in_download
-      .lock()
-      .unwrap()
-      .len()
+    self.loader.download_manager.state().active.len()
   }
 
   #[must_use]
   pub fn tiles_queued(&self) -> usize {
-    self
-      .loader
-      .download_manager
-      .priority_queue
-      .lock()
-      .unwrap()
-      .len()
+    self.loader.download_manager.state().pending.len()
   }
 
   pub fn from_config(config: &crate::config::Config) -> impl Iterator<Item = Self> {
@@ -744,6 +614,60 @@ impl TileLoader for CachedTileLoader {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn busy_downloads_wait_once_and_resume_in_priority_order() {
+    let manager = DownloadManager::new(1);
+    let tile = |x| Tile { x, y: 0, zoom: 2 };
+    let first = manager
+      .acquire(tile(0), TilePriority::Current)
+      .await
+      .unwrap();
+    let mut preload = Box::pin(manager.acquire(tile(1), TilePriority::Adjacent));
+    let mut visible = Box::pin(manager.acquire(tile(2), TilePriority::Current));
+    assert!(futures::poll!(&mut preload).is_pending());
+    assert!(futures::poll!(&mut visible).is_pending());
+    for _ in 0..10_000 {
+      assert!(
+        manager
+          .acquire(tile(2), TilePriority::Current)
+          .await
+          .is_none()
+      );
+    }
+    assert_eq!(manager.state().pending.len(), 2);
+    drop(first);
+    assert!(futures::poll!(&mut preload).is_pending());
+    let current = futures::poll!(&mut visible).map(|token| token.unwrap());
+    assert!(current.is_ready());
+    assert!(manager.state().active.contains(&tile(2)));
+    drop(current);
+    assert!(manager.state().active.contains(&tile(1)));
+    drop(preload);
+    assert!(manager.state().active.is_empty());
+    assert!(manager.state().pending.is_empty());
+  }
+
+  #[tokio::test]
+  async fn cancelled_waiters_leave_the_queue_and_only_failures_back_off() {
+    let manager = DownloadManager::new(1);
+    let tile = Tile {
+      x: 0,
+      y: 0,
+      zoom: 1,
+    };
+    let first = manager.acquire(tile, TilePriority::Current).await.unwrap();
+    let mut waiting = Box::pin(manager.acquire(Tile { x: 1, ..tile }, TilePriority::Adjacent));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    assert!(manager.state().pending.is_empty());
+    drop(first);
+    let mut retry = manager.acquire(tile, TilePriority::Current).await.unwrap();
+    retry.failed = true;
+    drop(retry);
+    assert!(manager.acquire(tile, TilePriority::Current).await.is_none());
+    assert!(manager.state().active.is_empty());
+  }
 
   #[test]
   fn app_user_agent_identifies_mapvas() {

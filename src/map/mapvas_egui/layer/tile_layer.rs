@@ -952,7 +952,7 @@ impl EguiLayer for TileLayer {
     let tiles_loaded = self.loaded_tiles.len();
 
     // Estimate rendering: in_flight minus downloading = rendering/queued for rendering
-    let tiles_rendering = tiles_in_flight.saturating_sub(tiles_downloading);
+    let tiles_rendering = tiles_in_flight.saturating_sub(tiles_downloading + tiles_queued);
 
     ui.horizontal(|ui| {
       ui.label("Tiles loaded:");
