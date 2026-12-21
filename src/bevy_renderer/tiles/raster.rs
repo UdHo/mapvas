@@ -1,7 +1,5 @@
-use std::collections::HashSet;
-
 use crate::map::{
-  coordinates::{PixelPosition, PixelRect, Tile, TilePriority},
+  coordinates::{PixelPosition, PixelRect, Tile},
   viewport::MapViewport,
 };
 use bevy::{prelude::*, sprite::Anchor};
@@ -9,8 +7,8 @@ use bevy::{prelude::*, sprite::Anchor};
 use super::super::{map::BevyMapViewport, surface::BevyRenderSurface};
 use super::{
   BevyGridTileSprite, BevyOsmAttributionBackground, BevyOsmAttributionText,
-  BevyTileLabelBackground, BevyTileLabelText, BevyTileLayer, BevyTileOverlayGizmos,
-  BevyTileRuntime, BevyTileSprite, CoordinateDisplayMode,
+  BevyTileLabelBackground, BevyTileLabelText, BevyTileLayer, BevyTileOverlayGizmos, BevyTileSprite,
+  CoordinateDisplayMode,
   screen::{
     coordinate_tile_rects, screen_to_bevy_2d, transform_for_screen_pos, transform_for_screen_rect,
     transform_for_screen_rect_at_z,
@@ -43,7 +41,6 @@ pub(super) fn update_bevy_tiles(
   mut commands: Commands,
   mut layer: ResMut<BevyTileLayer>,
   viewport: Res<BevyMapViewport>,
-  runtime: Res<BevyTileRuntime>,
   surface: Res<BevyRenderSurface>,
   mut sprites: Query<(Entity, &mut Transform, &mut Sprite, &mut Visibility), With<BevyTileSprite>>,
   mut grid_sprites: Query<
@@ -92,33 +89,18 @@ pub(super) fn update_bevy_tiles(
   >,
   mut overlay_gizmos: Gizmos<BevyTileOverlayGizmos>,
 ) {
-  let stale_entities = layer.stale_entities.drain(..).collect::<HashSet<_>>();
-  for entity in &stale_entities {
-    commands.entity(*entity).despawn();
+  let layer = &mut *layer;
+  for tile in &layer.plan.retired {
+    if let Some(entry) = layer.loaded_tiles.get(tile) {
+      for entity in &entry.entities {
+        if let Ok((_, _, _, mut visibility)) = sprites.get_mut(*entity) {
+          visibility.set_if_neq(Visibility::Hidden);
+        }
+      }
+    }
   }
 
-  if !layer.visible {
-    hide_tile_sprites(&mut sprites);
-    despawn_untracked_tile_sprites(
-      &mut commands,
-      &tracked_tile_entities(&layer),
-      &stale_entities,
-      &mut sprites,
-    );
-    hide_grid_tile_sprites(&mut grid_sprites);
-    hide_tile_labels(&mut label_backgrounds, &mut label_texts);
-    hide_osm_attribution(&mut attribution_backgrounds, &mut attribution_texts);
-    return;
-  }
-
-  let Some(viewport) = viewport.get() else {
-    hide_tile_sprites(&mut sprites);
-    despawn_untracked_tile_sprites(
-      &mut commands,
-      &tracked_tile_entities(&layer),
-      &stale_entities,
-      &mut sprites,
-    );
+  let Some(viewport) = viewport.get().filter(|_| layer.visible) else {
     hide_grid_tile_sprites(&mut grid_sprites);
     hide_tile_labels(&mut label_backgrounds, &mut label_texts);
     hide_osm_attribution(&mut attribution_backgrounds, &mut attribution_texts);
@@ -126,8 +108,7 @@ pub(super) fn update_bevy_tiles(
   };
   let surface = *surface;
 
-  let visible_tiles = layer.visible_tiles(viewport);
-  let runtime_handle = runtime.0.clone();
+  let visible_tiles = &layer.plan.visible;
   let native_vector_active = layer.native_vector_tiles_active();
   let show_osm_attribution = layer
     .tile_loader()
@@ -135,32 +116,18 @@ pub(super) fn update_bevy_tiles(
     && (!layer.loaded_tiles.is_empty() || !layer.loaded_native_vector_tiles.is_empty())
     && layer.coordinate_display_mode != CoordinateDisplayMode::GridOnly;
 
-  if !native_vector_active {
-    for tile in &visible_tiles {
-      if !layer.loaded_tiles.contains_key(tile) {
-        layer.request_tile(*tile, TilePriority::Current, runtime_handle.clone());
-      }
-    }
-  }
-
   if layer.coordinate_display_mode == CoordinateDisplayMode::GridOnly {
-    if native_vector_active {
-      layer.request_preload_native_vector_tiles(&visible_tiles, runtime_handle);
-    } else {
-      layer.request_preload_tiles(&visible_tiles, runtime_handle);
-    }
-    hide_tile_sprites(&mut sprites);
     update_grid_tile_sprites(
       &mut commands,
       viewport,
       surface,
-      &visible_tiles,
+      visible_tiles,
       &mut grid_sprites,
     );
     draw_coordinate_tile_borders(
       viewport,
       surface,
-      &visible_tiles,
+      visible_tiles,
       layer.coordinate_display_mode,
       &mut overlay_gizmos,
     );
@@ -168,7 +135,7 @@ pub(super) fn update_bevy_tiles(
       &mut commands,
       viewport,
       surface,
-      &visible_tiles,
+      visible_tiles,
       &mut label_backgrounds,
       &mut label_texts,
     );
@@ -187,7 +154,7 @@ pub(super) fn update_bevy_tiles(
   draw_coordinate_tile_borders(
     viewport,
     surface,
-    &visible_tiles,
+    visible_tiles,
     layer.coordinate_display_mode,
     &mut overlay_gizmos,
   );
@@ -198,7 +165,7 @@ pub(super) fn update_bevy_tiles(
       &mut commands,
       viewport,
       surface,
-      &visible_tiles,
+      visible_tiles,
       &mut label_backgrounds,
       &mut label_texts,
     );
@@ -212,20 +179,10 @@ pub(super) fn update_bevy_tiles(
     &mut attribution_texts,
   );
   if native_vector_active {
-    hide_tile_sprites(&mut sprites);
     return;
   }
 
-  let mut tiles_to_draw = visible_tiles
-    .iter()
-    .filter_map(|tile| loaded_tile_or_parent(&layer, *tile))
-    .collect::<Vec<_>>();
-  tiles_to_draw.sort_unstable_by_key(|tile| tile.zoom);
-  tiles_to_draw.dedup();
-  tiles_to_draw.reverse();
-
-  let draw_set: HashSet<Tile> = tiles_to_draw.iter().copied().collect();
-  for tile in &tiles_to_draw {
+  for tile in &layer.plan.ordered {
     let tile = *tile;
     let tile_rects = coordinate_tile_rects(viewport, tile);
     let tint = tile_tint(layer.coordinate_display_mode, tile);
@@ -268,42 +225,6 @@ pub(super) fn update_bevy_tiles(
       }
     }
   }
-
-  layer.request_preload_tiles(&visible_tiles, runtime_handle);
-
-  for (tile, entry) in &mut layer.loaded_tiles {
-    if draw_set.contains(tile) {
-      continue;
-    }
-    for entity in &entry.entities {
-      if let Ok((_, _, _, mut visibility)) = sprites.get_mut(*entity) {
-        *visibility = Visibility::Hidden;
-      }
-    }
-  }
-
-  despawn_untracked_tile_sprites(
-    &mut commands,
-    &tracked_tile_entities(&layer),
-    &stale_entities,
-    &mut sprites,
-  );
-}
-
-fn hide_tile_sprites(
-  sprites: &mut Query<(Entity, &mut Transform, &mut Sprite, &mut Visibility), With<BevyTileSprite>>,
-) {
-  for (_, _, _, mut visibility) in sprites.iter_mut() {
-    *visibility = Visibility::Hidden;
-  }
-}
-
-fn tracked_tile_entities(layer: &BevyTileLayer) -> HashSet<Entity> {
-  layer
-    .loaded_tiles
-    .values()
-    .flat_map(|entry| entry.entities.iter().copied())
-    .collect()
 }
 
 fn spawn_tile_sprite(
@@ -317,21 +238,6 @@ fn spawn_tile_sprite(
   sprite.custom_size = Some(custom_size);
   sprite.color = tint;
   commands.spawn((sprite, transform, BevyTileSprite)).id()
-}
-
-fn despawn_untracked_tile_sprites(
-  commands: &mut Commands,
-  tracked_entities: &HashSet<Entity>,
-  stale_entities: &HashSet<Entity>,
-  sprites: &mut Query<(Entity, &mut Transform, &mut Sprite, &mut Visibility), With<BevyTileSprite>>,
-) {
-  for (entity, _, _, mut visibility) in sprites.iter_mut() {
-    if tracked_entities.contains(&entity) || stale_entities.contains(&entity) {
-      continue;
-    }
-    *visibility = Visibility::Hidden;
-    commands.entity(entity).despawn();
-  }
 }
 
 fn hide_grid_tile_sprites(
@@ -688,15 +594,6 @@ fn tile_border_color(mode: CoordinateDisplayMode) -> Color {
     Color::srgb(80.0 / 255.0, 80.0 / 255.0, 80.0 / 255.0)
   } else {
     Color::srgb(100.0 / 255.0, 100.0 / 255.0, 100.0 / 255.0)
-  }
-}
-
-fn loaded_tile_or_parent(layer: &BevyTileLayer, mut tile: Tile) -> Option<Tile> {
-  loop {
-    if layer.loaded_tiles.contains_key(&tile) {
-      return Some(tile);
-    }
-    tile = tile.parent()?;
   }
 }
 

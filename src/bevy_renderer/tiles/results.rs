@@ -92,18 +92,7 @@ pub(super) fn collect_finished_tiles(
             debug_features,
           },
         ) {
-          layer.stale_native_vector_entities.extend(
-            entry
-              .instances
-              .into_iter()
-              .flat_map(|instance| instance.entities)
-              .chain(entry.labels.into_iter().flat_map(|label| {
-                label
-                  .entities
-                  .into_iter()
-                  .flat_map(|copy| [copy.marker, copy.text])
-              })),
-          );
+          layer.stale_entities.extend(entry.into_entities());
         }
       }
       BevyTileResult::Failed { generation, tile } => {

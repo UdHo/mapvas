@@ -259,7 +259,7 @@ impl Default for Config {
           name: "OpenFreeMap Vector (experimental)".to_string(),
           url: DEFAULT_VECTOR_TILE_URL.to_string(),
           tile_type: TileType::Vector,
-          max_zoom: Some(15),
+          max_zoom: Some(14),
         },
       ],
       tile_cache_dir: home_dir().map(|p| p.join(".mapvas_tile_cache")),
@@ -447,6 +447,7 @@ mod tests {
     let config = Config::default();
     assert_eq!(config.tile_provider.len(), 2);
     assert_eq!(config.tile_provider[0].name, "OpenStreetMap");
+    assert_eq!(config.tile_provider[1].get_max_zoom(), 14);
     assert_eq!(config.search_providers.len(), 2);
     assert_eq!(config.heading_style, HeadingStyle::Arrow);
     assert!(config.tile_cache_dir.is_some());

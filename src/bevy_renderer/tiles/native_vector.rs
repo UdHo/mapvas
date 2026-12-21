@@ -3,10 +3,8 @@ mod content;
 use content::native_vector_color;
 pub(super) use content::native_vector_tile_content;
 
-use std::collections::{HashMap, HashSet};
-
 use crate::map::{
-  coordinates::{CANVAS_SIZE, PixelCoordinate, PixelPosition, Tile, TileCoordinate, TilePriority},
+  coordinates::{CANVAS_SIZE, PixelCoordinate, PixelPosition, Tile, TileCoordinate},
   tile_renderer::{StyleConfig, should_show_place_point_label, style_config},
   viewport::MapViewport,
 };
@@ -15,10 +13,9 @@ use bevy::{prelude::*, sprite::Anchor};
 use super::super::{map::BevyMapViewport, surface::BevyRenderSurface};
 use super::{
   BevyNativeVectorTileLabelMarker, BevyNativeVectorTileLabelText, BevyNativeVectorTileMesh,
-  BevyTileLayer, BevyTileOverlayGizmos, BevyTileRuntime, CoordinateDisplayMode,
-  NativeVectorDebugFeature, NativeVectorDebugGeometry, NativeVectorDebugSelection,
-  NativeVectorTileBounds, NativeVectorTileLabelCopy, NativeVectorTileLabelInstance,
-  NativeVectorTileMeshInstance,
+  BevyTileLayer, BevyTileOverlayGizmos, NativeVectorDebugFeature, NativeVectorDebugGeometry,
+  NativeVectorDebugSelection, NativeVectorTileBounds, NativeVectorTileLabelCopy,
+  NativeVectorTileLabelInstance, NativeVectorTileMeshInstance,
   fonts::BevyTileLabelFonts,
   screen::{
     native_vector_bounds_visible_wrap_offsets, native_vector_label_font_size,
@@ -67,15 +64,6 @@ type NativeVectorLabelTextQuery<'w, 's> = Query<
   ),
 >;
 
-fn loaded_native_vector_tile_or_parent(layer: &BevyTileLayer, mut tile: Tile) -> Option<Tile> {
-  loop {
-    if layer.loaded_native_vector_tiles.contains_key(&tile) {
-      return Some(tile);
-    }
-    tile = tile.parent()?;
-  }
-}
-
 pub(super) fn select_debug_feature(
   layer: &BevyTileLayer,
   viewport: MapViewport,
@@ -91,7 +79,7 @@ pub(super) fn select_debug_feature(
   let mut best = None::<((u8, f32), &NativeVectorDebugFeature)>;
 
   // A fallback parent may still be drawn for a sibling of the clicked tile.
-  let drawn = &layer.native_vector_drawn_mesh_tiles;
+  let drawn = &layer.plan.drawn;
   let click_zoom = drawn
     .iter()
     .filter(|tile| native_vector_request_tile_at(click, tile.zoom) == **tile)
@@ -391,15 +379,18 @@ mod tests {
     };
     assert_eq!(selected_zoom(&layer), None);
     layer
-      .native_vector_drawn_mesh_tiles
+      .plan
+      .drawn
       .insert(native_vector_request_tile_at(click, 1));
     assert_eq!(selected_zoom(&layer), Some(1));
     layer
-      .native_vector_drawn_mesh_tiles
+      .plan
+      .drawn
       .insert(native_vector_request_tile_at(click, 0));
     assert_eq!(selected_zoom(&layer), Some(1));
     layer
-      .native_vector_drawn_mesh_tiles
+      .plan
+      .drawn
       .remove(&native_vector_request_tile_at(click, 1));
     assert_eq!(selected_zoom(&layer), Some(0));
   }
@@ -462,70 +453,29 @@ pub(super) fn update_native_vector_tiles(
   mut commands: Commands,
   mut layer: ResMut<BevyTileLayer>,
   viewport: Res<BevyMapViewport>,
-  runtime: Res<BevyTileRuntime>,
   surface: Res<BevyRenderSurface>,
   mut meshes: Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
 ) {
-  let stale_entities = layer
-    .stale_native_vector_entities
-    .drain(..)
-    .collect::<HashSet<_>>();
-  for entity in &stale_entities {
-    commands.entity(*entity).despawn();
+  let layer = &mut *layer;
+  for tile in &layer.plan.retired {
+    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
+      for instance in &entry.instances {
+        hide_native_vector_tile_entities(&instance.entities, &mut meshes);
+      }
+    }
   }
-
-  if !layer.native_vector_tiles_active() {
-    hide_native_vector_tile_meshes(&mut meshes);
-    layer.native_vector_drawn_mesh_tiles.clear();
-    despawn_untracked_native_vector_tile_meshes(
-      &mut commands,
-      &layer,
-      &stale_entities,
-      &mut meshes,
-    );
-    return;
-  }
-  let Some(viewport) = viewport.get() else {
-    hide_native_vector_tile_meshes(&mut meshes);
-    layer.native_vector_drawn_mesh_tiles.clear();
-    despawn_untracked_native_vector_tile_meshes(
-      &mut commands,
-      &layer,
-      &stale_entities,
-      &mut meshes,
-    );
+  let Some(viewport) = viewport
+    .get()
+    .filter(|_| layer.native_vector_tiles_active())
+  else {
     return;
   };
   let surface = *surface;
-
-  if layer.coordinate_display_mode == CoordinateDisplayMode::GridOnly {
-    hide_native_vector_tile_meshes(&mut meshes);
-    layer.native_vector_drawn_mesh_tiles.clear();
-    return;
-  }
-
-  let visible_tiles = layer.visible_tiles(viewport);
-  let runtime_handle = runtime.0.clone();
-  for tile in &visible_tiles {
-    // Parent tiles are a draw fallback only; exact visible tiles still need a current-priority request.
-    layer.request_native_vector_tile(*tile, TilePriority::Current, runtime_handle.clone());
-  }
-  layer.request_preload_native_vector_tiles(&visible_tiles, runtime_handle);
-
-  let mut tiles_to_draw = visible_tiles
-    .iter()
-    .filter_map(|tile| loaded_native_vector_tile_or_parent(&layer, *tile))
-    .collect::<Vec<_>>();
-  tiles_to_draw.sort_unstable_by_key(|tile| tile.zoom);
-  tiles_to_draw.dedup();
-  tiles_to_draw.reverse();
-
-  let draw_set: HashSet<Tile> = tiles_to_draw.iter().copied().collect();
-  for tile in &tiles_to_draw {
+  for tile in &layer.plan.ordered {
     let entry = layer
       .loaded_native_vector_tiles
       .get_mut(tile)
-      .expect("native vector tile was checked");
+      .expect("planned vector tile");
     for instance in &mut entry.instances {
       update_native_vector_tile_mesh_instance(
         &mut commands,
@@ -536,18 +486,6 @@ pub(super) fn update_native_vector_tiles(
       );
     }
   }
-
-  // Only tiles drawn in the previous frame can still have visible entities.
-  let previously_drawn = std::mem::replace(&mut layer.native_vector_drawn_mesh_tiles, draw_set);
-  for tile in previously_drawn.difference(&layer.native_vector_drawn_mesh_tiles) {
-    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
-      for instance in &entry.instances {
-        hide_native_vector_tile_entities(&instance.entities, &mut meshes);
-      }
-    }
-  }
-
-  despawn_untracked_native_vector_tile_meshes(&mut commands, &layer, &stale_entities, &mut meshes);
 }
 
 pub(super) fn update_native_vector_tile_labels(
@@ -559,57 +497,39 @@ pub(super) fn update_native_vector_tile_labels(
   mut markers: NativeVectorLabelMarkerQuery<'_, '_>,
   mut texts: NativeVectorLabelTextQuery<'_, '_>,
 ) {
-  if !layer.native_vector_tiles_active() {
-    hide_native_vector_tile_labels(&mut markers, &mut texts);
-    layer.native_vector_drawn_label_tiles.clear();
-    despawn_untracked_native_vector_tile_labels(&mut commands, &layer, &mut markers, &mut texts);
-    return;
+  let layer = &mut *layer;
+  for tile in &layer.plan.retired {
+    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
+      for label in &entry.labels {
+        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
+      }
+    }
   }
-  let Some(viewport) = viewport.get() else {
-    hide_native_vector_tile_labels(&mut markers, &mut texts);
-    layer.native_vector_drawn_label_tiles.clear();
-    despawn_untracked_native_vector_tile_labels(&mut commands, &layer, &mut markers, &mut texts);
+  let Some(viewport) = viewport
+    .get()
+    .filter(|_| layer.native_vector_tiles_active())
+  else {
     return;
   };
   let surface = *surface;
-  if layer.coordinate_display_mode == CoordinateDisplayMode::GridOnly {
-    hide_native_vector_tile_labels(&mut markers, &mut texts);
-    layer.native_vector_drawn_label_tiles.clear();
-    despawn_untracked_native_vector_tile_labels(&mut commands, &layer, &mut markers, &mut texts);
-    return;
-  }
-
-  let visible_tiles = if layer.last_visible_tiles.is_empty() {
-    layer.visible_tiles(viewport)
-  } else {
-    layer.last_visible_tiles.clone()
-  };
-  let mut tiles_to_draw = visible_tiles
-    .iter()
-    .filter_map(|tile| loaded_native_vector_tile_or_parent(&layer, *tile))
-    .collect::<Vec<_>>();
-  tiles_to_draw.sort_unstable_by_key(|tile| tile.zoom);
-  tiles_to_draw.dedup();
-  tiles_to_draw.reverse();
-
   let cfg = style_config();
-  let label_responsibilities = native_vector_label_responsibilities(&layer, &visible_tiles);
-  let request_zoom = visible_tiles
-    .first()
-    .map_or(layer.current_request_zoom, |tile| tile.zoom);
+  let request_zoom = layer.current_request_zoom;
   let map_zoom = layer.current_ideal_zoom;
-  let draw_set: HashSet<Tile> = tiles_to_draw.iter().copied().collect();
-  for tile in &tiles_to_draw {
+  for tile in &layer.plan.ordered {
     let entry = layer
       .loaded_native_vector_tiles
       .get_mut(tile)
-      .expect("native vector tile was checked");
+      .expect("planned vector tile");
     for label in &mut entry.labels {
       if !should_show_place_point_label(label.max_point_zoom, map_zoom) {
         hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
         continue;
       }
-      if !native_vector_label_is_responsible(label, request_zoom, label_responsibilities.get(tile))
+      if layer
+        .plan
+        .owners
+        .get(&native_vector_request_tile_at(label.coord, request_zoom))
+        != Some(tile)
       {
         hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
         continue;
@@ -626,46 +546,6 @@ pub(super) fn update_native_vector_tile_labels(
       );
     }
   }
-
-  let previously_drawn = std::mem::replace(&mut layer.native_vector_drawn_label_tiles, draw_set);
-  for tile in previously_drawn.difference(&layer.native_vector_drawn_label_tiles) {
-    if let Some(entry) = layer.loaded_native_vector_tiles.get(tile) {
-      for label in &entry.labels {
-        hide_native_vector_tile_label_entities(&label.entities, &mut markers, &mut texts);
-      }
-    }
-  }
-
-  despawn_untracked_native_vector_tile_labels(&mut commands, &layer, &mut markers, &mut texts);
-}
-
-fn native_vector_label_responsibilities(
-  layer: &BevyTileLayer,
-  visible_tiles: &[Tile],
-) -> HashMap<Tile, HashSet<Tile>> {
-  let mut responsibilities = HashMap::<Tile, HashSet<Tile>>::new();
-  for requested_tile in visible_tiles {
-    let Some(draw_tile) = loaded_native_vector_tile_or_parent(layer, *requested_tile) else {
-      continue;
-    };
-    responsibilities
-      .entry(draw_tile)
-      .or_default()
-      .insert(*requested_tile);
-  }
-  responsibilities
-}
-
-fn native_vector_label_is_responsible(
-  label: &NativeVectorTileLabelInstance,
-  request_zoom: u8,
-  responsible_tiles: Option<&HashSet<Tile>>,
-) -> bool {
-  let Some(responsible_tiles) = responsible_tiles else {
-    return false;
-  };
-  let request_tile = native_vector_request_tile_at(label.coord, request_zoom);
-  responsible_tiles.contains(&request_tile)
 }
 
 fn native_vector_request_tile_at(coord: PixelCoordinate, zoom: u8) -> Tile {
@@ -883,17 +763,10 @@ fn spawn_native_vector_tile_mesh(
       Mesh2d(instance.mesh.clone()),
       MeshMaterial2d(instance.material.clone()),
       transform,
+      Visibility::Visible,
       BevyNativeVectorTileMesh,
     ))
     .id()
-}
-
-fn hide_native_vector_tile_meshes(
-  meshes: &mut Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
-) {
-  for (_, _, mut visibility) in meshes.iter_mut() {
-    visibility.set_if_neq(Visibility::Hidden);
-  }
 }
 
 fn hide_native_vector_tile_entities(
@@ -904,18 +777,6 @@ fn hide_native_vector_tile_entities(
     if let Ok((_, _, mut visibility)) = meshes.get_mut(*entity) {
       visibility.set_if_neq(Visibility::Hidden);
     }
-  }
-}
-
-fn hide_native_vector_tile_labels(
-  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
-  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
-) {
-  for (_, _, _, mut visibility) in markers.iter_mut() {
-    visibility.set_if_neq(Visibility::Hidden);
-  }
-  for (_, _, _, _, _, _, mut visibility) in texts.iter_mut() {
-    visibility.set_if_neq(Visibility::Hidden);
   }
 }
 
@@ -931,99 +792,5 @@ fn hide_native_vector_tile_label_entities(
     if let Ok((_, _, _, _, _, _, mut visibility)) = texts.get_mut(copy.text) {
       visibility.set_if_neq(Visibility::Hidden);
     }
-  }
-}
-
-fn tracked_native_vector_tile_label_entities(layer: &BevyTileLayer) -> HashSet<Entity> {
-  layer
-    .loaded_native_vector_tiles
-    .values()
-    .flat_map(|entry| {
-      entry.labels.iter().flat_map(|label| {
-        label
-          .entities
-          .iter()
-          .flat_map(|copy| [copy.marker, copy.text])
-      })
-    })
-    .collect()
-}
-
-fn tracked_native_vector_tile_entities(layer: &BevyTileLayer) -> HashSet<Entity> {
-  layer
-    .loaded_native_vector_tiles
-    .values()
-    .flat_map(|entry| {
-      entry
-        .instances
-        .iter()
-        .flat_map(|instance| instance.entities.iter().copied())
-    })
-    .collect()
-}
-
-/// Safety net for mesh entities that are no longer owned by a loaded tile. Building the set of
-/// tracked entities is expensive with many loaded tiles, so it only runs when the query holds
-/// more entities than the tiles track.
-fn despawn_untracked_native_vector_tile_meshes(
-  commands: &mut Commands,
-  layer: &BevyTileLayer,
-  stale_entities: &HashSet<Entity>,
-  meshes: &mut Query<(Entity, &mut Transform, &mut Visibility), With<BevyNativeVectorTileMesh>>,
-) {
-  let tracked_count = layer
-    .loaded_native_vector_tiles
-    .values()
-    .flat_map(|entry| &entry.instances)
-    .map(|instance| instance.entities.len())
-    .sum::<usize>();
-  let pending_stale = stale_entities
-    .iter()
-    .filter(|entity| meshes.contains(**entity))
-    .count();
-  if meshes.iter().count() <= tracked_count + pending_stale {
-    return;
-  }
-  let tracked_entities = tracked_native_vector_tile_entities(layer);
-  for (entity, _, mut visibility) in meshes.iter_mut() {
-    if tracked_entities.contains(&entity) || stale_entities.contains(&entity) {
-      continue;
-    }
-    *visibility = Visibility::Hidden;
-    commands.entity(entity).despawn();
-  }
-}
-
-/// Safety net for label entities that are no longer owned by a loaded tile; see
-/// [`despawn_untracked_native_vector_tile_meshes`].
-fn despawn_untracked_native_vector_tile_labels(
-  commands: &mut Commands,
-  layer: &BevyTileLayer,
-  markers: &mut NativeVectorLabelMarkerQuery<'_, '_>,
-  texts: &mut NativeVectorLabelTextQuery<'_, '_>,
-) {
-  let tracked_count = layer
-    .loaded_native_vector_tiles
-    .values()
-    .flat_map(|entry| &entry.labels)
-    .map(|label| label.entities.len())
-    .sum::<usize>();
-  if markers.iter().count() <= tracked_count && texts.iter().count() <= tracked_count {
-    return;
-  }
-  let tracked_entities = tracked_native_vector_tile_label_entities(layer);
-  for (entity, _, _, mut visibility) in markers.iter_mut() {
-    if tracked_entities.contains(&entity) {
-      continue;
-    }
-    *visibility = Visibility::Hidden;
-    commands.entity(entity).try_despawn();
-  }
-  for (entity, _, _, _, _, _, mut visibility) in texts.iter_mut() {
-    if tracked_entities.contains(&entity) {
-      continue;
-    }
-    *visibility = Visibility::Hidden;
-    commands.entity(entity).try_despawn();
   }
 }

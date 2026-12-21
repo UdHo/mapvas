@@ -636,11 +636,7 @@ impl ExternalCommand {
 
     if !response.stdout.is_empty() {
       let available_width = (ui.available_width() - 80.0).max(30.0);
-      let stdout_preview = if response.stdout.len() > 100 {
-        format!("{}...", &response.stdout[..100].replace('\n', " "))
-      } else {
-        response.stdout.replace('\n', " ")
-      };
+      let stdout_preview = output_preview(&response.stdout);
 
       let (truncated_stdout, _was_truncated) =
         super::truncate_label_by_width(ui, &stdout_preview, available_width);
@@ -668,11 +664,7 @@ impl ExternalCommand {
 
     if !response.stderr.is_empty() {
       let available_width = (ui.available_width() - 80.0).max(30.0);
-      let stderr_preview = if response.stderr.len() > 100 {
-        format!("{}...", &response.stderr[..100].replace('\n', " "))
-      } else {
-        response.stderr.replace('\n', " ")
-      };
+      let stderr_preview = output_preview(&response.stderr);
 
       let (truncated_stderr, _was_truncated) =
         super::truncate_label_by_width(ui, &stderr_preview, available_width);
@@ -1228,6 +1220,16 @@ impl Command for ExternalCommand {
   }
 }
 
+fn output_preview(output: &str) -> String {
+  if let Some((end, _)) = output.char_indices().nth(100) {
+    let mut preview = output[..end].replace('\n', " ");
+    preview.push_str("...");
+    preview
+  } else {
+    output.replace('\n', " ")
+  }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1242,6 +1244,20 @@ mod tests {
     },
     parser::{Parsers, TTJsonParser},
   };
+
+  #[test]
+  fn output_preview_keeps_complete_unicode_characters() {
+    let prefix = "a".repeat(99);
+    assert_eq!(
+      super::output_preview(&format!("{prefix}é!")),
+      format!("{prefix}é...")
+    );
+    assert_eq!(
+      super::output_preview(&format!("{prefix}é")),
+      format!("{prefix}é")
+    );
+    assert_eq!(super::output_preview("a\nb"), "a b");
+  }
 
   #[test]
   fn test_serialize_curl() {

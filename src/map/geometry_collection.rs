@@ -108,23 +108,23 @@ impl Label {
   #[must_use]
   pub fn short(&self) -> String {
     // For very long names, create a more compact version
-    if self.name.len() > 25 {
+    if self.name.chars().nth(25).is_some() {
       if let Some(arrow_pos) = self.name.find(" → ") {
         // Extract just the NodeId part: "Label NodeId: 284325" -> "NodeId: 284325"
         let before_arrow = &self.name[..arrow_pos];
         if let Some(node_pos) = before_arrow.find("NodeId: ") {
           let node_part = &before_arrow[node_pos..];
-          if node_part.len() <= 20 {
+          if node_part.chars().nth(20).is_none() {
             return node_part.to_string();
           }
         }
-        if before_arrow.len() <= 20 {
+        if before_arrow.chars().nth(20).is_none() {
           return before_arrow.to_string();
         }
       }
 
       // If no arrow or still too long, just truncate
-      format!("{}...", &self.name[..22])
+      format!("{:.22}...", self.name)
     } else {
       self.name.clone()
     }
@@ -567,6 +567,17 @@ mod tests {
     let label = Label::new("This is a very long label name that exceeds 25 characters".to_string());
     assert!(label.short().len() <= 25);
     assert!(label.short().ends_with("..."));
+  }
+
+  #[test]
+  fn label_short_keeps_complete_unicode_characters() {
+    // The final é spans bytes 21..23.
+    let label = Label::from("12345678901234 Charité Berlin");
+    assert_eq!(label.short(), "12345678901234 Charité...");
+    let exact = "é".repeat(25);
+    assert_eq!(Label::from(exact.as_str()).short(), exact);
+    let arrow = Label::from("Université Charité → Berlin Mitte");
+    assert_eq!(arrow.short(), "Université Charité");
   }
 
   #[test]

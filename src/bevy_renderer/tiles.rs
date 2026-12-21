@@ -10,8 +10,8 @@ use crate::{
   config::{Config, TileProvider, TileType},
   map::{
     coordinates::{
-      PixelCoordinate, PixelPosition, Tile, TileCoordinate, TilePriority, generate_preload_tiles,
-      tile_zoom_for_transform, tiles_in_box,
+      PixelCoordinate, PixelPosition, Tile, TileCoordinate, TilePriority, tile_zoom_for_transform,
+      tiles_in_box,
     },
     tile_loader::{CachedTileLoader, TileLoader, TileSource},
     tile_renderer::{
@@ -28,6 +28,7 @@ use super::repaint::BevyWakeup;
 mod detail;
 mod fonts;
 mod native_vector;
+mod plan;
 mod raster;
 mod results;
 mod screen;
@@ -61,6 +62,7 @@ impl Plugin for BevyTilePlugin {
         Update,
         (
           results::collect_finished_tiles,
+          plan::prepare_tiles,
           raster::update_bevy_tiles,
           native_vector::update_native_vector_tiles,
           native_vector::update_native_vector_tile_labels,
@@ -223,6 +225,21 @@ struct BevyNativeVectorTileEntry {
   debug_features: Vec<NativeVectorDebugFeature>,
 }
 
+impl BevyNativeVectorTileEntry {
+  fn into_entities(self) -> impl Iterator<Item = Entity> {
+    self
+      .instances
+      .into_iter()
+      .flat_map(|instance| instance.entities)
+      .chain(self.labels.into_iter().flat_map(|label| {
+        label
+          .entities
+          .into_iter()
+          .flat_map(|copy| [copy.marker, copy.text])
+      }))
+  }
+}
+
 struct NativeVectorTileContent {
   meshes: Vec<NativeVectorTileMeshSpec>,
   labels: Vec<NativeVectorTileLabelSpec>,
@@ -264,12 +281,9 @@ pub struct BevyTileLayer {
   loaded_native_vector_tiles: HashMap<Tile, BevyNativeVectorTileEntry>,
   in_flight_tiles: HashSet<Tile>,
   stale_entities: Vec<Entity>,
-  stale_native_vector_entities: Vec<Entity>,
-  native_vector_drawn_mesh_tiles: HashSet<Tile>,
-  native_vector_drawn_label_tiles: HashSet<Tile>,
+  plan: plan::TilePlan,
   raster_renderer: Arc<dyn TileRenderer>,
   vector_renderer: Arc<dyn TileRenderer>,
-  last_visible_tiles: Vec<Tile>,
   preload_enabled: bool,
   generation: u64,
   last_style_version: u64,
@@ -308,12 +322,9 @@ impl BevyTileLayer {
       loaded_native_vector_tiles: HashMap::new(),
       in_flight_tiles: HashSet::new(),
       stale_entities: Vec::new(),
-      stale_native_vector_entities: Vec::new(),
-      native_vector_drawn_mesh_tiles: HashSet::new(),
-      native_vector_drawn_label_tiles: HashSet::new(),
+      plan: plan::TilePlan::default(),
       raster_renderer: Arc::new(RasterTileRenderer::new()),
       vector_renderer: Arc::new(VectorTileRenderer::new()),
-      last_visible_tiles: Vec::new(),
       preload_enabled: true,
       generation: 0,
       last_style_version: style_version(),
@@ -551,7 +562,7 @@ impl BevyTileLayer {
   }
 
   pub fn select_debug_feature(&mut self, screen_pos: PixelPosition, viewport: Option<MapViewport>) {
-    if !self.debug_elements_enabled {
+    if !self.debug_elements_enabled || !self.native_vector_tiles_active() {
       return;
     }
     self.selected_debug_feature =
@@ -559,7 +570,7 @@ impl BevyTileLayer {
   }
 
   fn debug_ui(&self, ui: &mut egui::Ui) {
-    if !self.debug_elements_enabled {
+    if !self.debug_elements_enabled || !self.native_vector_tiles_active() {
       return;
     }
 
@@ -617,7 +628,7 @@ impl BevyTileLayer {
   fn clear_tiles(&mut self) {
     self.generation = self.generation.wrapping_add(1);
     self.in_flight_tiles.clear();
-    self.last_visible_tiles.clear();
+    self.plan = plan::TilePlan::default();
     self.selected_debug_feature = None;
     for entry in self.loaded_tiles.drain().map(|(_, entry)| entry) {
       self.stale_entities.extend(entry.entities);
@@ -627,18 +638,7 @@ impl BevyTileLayer {
       .drain()
       .map(|(_, entry)| entry)
     {
-      self.stale_native_vector_entities.extend(
-        entry
-          .instances
-          .into_iter()
-          .flat_map(|instance| instance.entities)
-          .chain(entry.labels.into_iter().flat_map(|label| {
-            label
-              .entities
-              .into_iter()
-              .flat_map(|copy| [copy.marker, copy.text])
-          })),
-      );
+      self.stale_entities.extend(entry.into_entities());
     }
   }
 
@@ -687,9 +687,7 @@ impl BevyTileLayer {
     let min_pos = TileCoordinate::from_pixel_position(vp_min, request_zoom);
     let max_pos = TileCoordinate::from_pixel_position(vp_max, request_zoom);
 
-    let visible_tiles: Vec<Tile> = tiles_in_box(min_pos, max_pos).collect();
-    self.last_visible_tiles.clone_from(&visible_tiles);
-    visible_tiles
+    tiles_in_box(min_pos, max_pos).collect()
   }
 
   fn request_tile(&mut self, tile: Tile, priority: TilePriority, runtime: tokio::runtime::Handle) {
@@ -941,42 +939,6 @@ impl BevyTileLayer {
       tile = tile.parent()?;
     }
     Some(tile)
-  }
-
-  fn request_preload_tiles(&mut self, visible_tiles: &[Tile], runtime: tokio::runtime::Handle) {
-    let Some(tile_loader) = self.tile_loader() else {
-      return;
-    };
-    if !self.preload_enabled || !tile_loader.allows_preloading() {
-      return;
-    }
-
-    for (tile, priority) in generate_preload_tiles(visible_tiles)
-      .into_iter()
-      .take(MAX_PRELOAD_TILES)
-    {
-      self.request_tile(tile, priority, runtime.clone());
-    }
-  }
-
-  fn request_preload_native_vector_tiles(
-    &mut self,
-    visible_tiles: &[Tile],
-    runtime: tokio::runtime::Handle,
-  ) {
-    let Some(tile_loader) = self.tile_loader() else {
-      return;
-    };
-    if !self.preload_enabled || !tile_loader.allows_preloading() {
-      return;
-    }
-
-    for (tile, priority) in generate_preload_tiles(visible_tiles)
-      .into_iter()
-      .take(MAX_PRELOAD_TILES)
-    {
-      self.request_native_vector_tile(tile, priority, runtime.clone());
-    }
   }
 }
 

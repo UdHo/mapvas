@@ -216,7 +216,8 @@ pub fn generate_preload_tiles(visible_tiles: &[Tile]) -> Vec<(Tile, TilePriority
 
   // Remove duplicates and sort by priority
   preload_tiles.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.zoom.cmp(&b.0.zoom)));
-  preload_tiles.dedup_by(|a, b| a.0 == b.0);
+  let mut seen: std::collections::HashSet<_> = visible_tiles.iter().copied().collect();
+  preload_tiles.retain(|(tile, _)| seen.insert(*tile));
 
   preload_tiles
 }
@@ -522,6 +523,20 @@ mod tests {
     let priorities: std::collections::HashSet<_> = preload.iter().map(|(_, p)| *p).collect();
     assert!(priorities.contains(&TilePriority::Adjacent)); // Surrounding tiles
     assert!(priorities.contains(&TilePriority::ZoomLevel)); // Parent and children
+  }
+
+  #[test]
+  fn preload_skips_visible_and_repeated_neighbors() {
+    let visible = Tile {
+      x: 1,
+      y: 1,
+      zoom: 2,
+    }
+    .children();
+    let mut seen: std::collections::HashSet<_> = visible.iter().copied().collect();
+    let preload = generate_preload_tiles(&visible);
+    assert!(preload.iter().all(|(tile, _)| seen.insert(*tile)));
+    assert!(preload.windows(2).all(|pair| pair[0].1 <= pair[1].1));
   }
 
   #[test]
