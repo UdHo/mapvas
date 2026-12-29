@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 axum = "0.8.9"
 image = "0.25.10"
-itertools = "0.15.0"
+itertools = "0.16.0"
 log = "0.4.32"
 rayon = "1.12.0"
 serde = "1.0.219"
